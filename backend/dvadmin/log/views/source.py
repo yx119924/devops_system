@@ -45,6 +45,11 @@ _SKIP_PREFIX = ('.', 'monitoring-', 'ilm-history', 'security-', 'deprecation-', 
 # 命中总数统计上限：ES 默认 10000，超了只返回 relation=gte；放宽到 10 万兼顾准确与性能
 TOTAL_HIT_CAP = 100000
 
+# 单次检索最多返回多少条日志。前端首次取 5000（2026-11-30 用户要求，原为 100），
+# 「加载更多」每次 1000。★ 不要去掉这个上限：一次返回几万条 _source 会把
+# 后端序列化、网络传输、浏览器 JSON 解析三处同时拖慢，表现为「查询转圈很久然后无响应」。
+MAX_PAGE_SIZE = 5000
+
 
 def _to_int(value):
     try:
@@ -456,7 +461,11 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
         from_ts = _norm_ts(body.get('from'))
         to_ts = _norm_ts(body.get('to'))
         try:
-            size = max(1, min(int(body.get('size', 50)), 200))
+            # ★ 单页上限（2026-11-30 由 200 放宽到 5000）：
+            #   前端首次查询取 INITIAL_SIZE=5000，之后「加载更多」每次 1000。
+            #   仍有上限 —— 一次把几万条 _source 塞进响应，序列化 + 传输 + 浏览器解析都会拖垮，
+            #   而且 ES 的 from+size 本身就翻不过 max_result_window（默认 1 万）。
+            size = max(1, min(int(body.get('size', 50)), MAX_PAGE_SIZE))
         except (TypeError, ValueError):
             size = 50
         try:
@@ -504,12 +513,22 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
         if services:
             filters.append({"terms": {"service_name": services}})
 
+        # ★★ 排序必须**唯一**，否则 from/size 翻页会重复或漏（2026-11-30 加「加载更多」时补）：
+        #   只按 @timestamp 排时，同一毫秒的多条日志先后由 ES 内部决定；
+        #   第 1 页和第 2 页是两次独立请求，两次之间的内部顺序可能变 ⇒
+        #   用户会看到重复条目，同时另一些条目永远翻不到。
+        #   用 filebeat 写入的 log.offset 做 tie-break：同一文件内单调递增且唯一。
+        #   ★ missing: _last —— 老索引（非 filebeat 采集）没有该字段，排序时当作排在最后，
+        #     不会报错；若写成 missing: _first 会把没有偏移的文档全部顶到最前，打乱时间序。
         dsl = {
             "size": size,
             "from": offset,
             # ES 默认 total 只统计到 10000 就返回 relation=gte，这里放宽到 10 万
             "track_total_hits": TOTAL_HIT_CAP,
-            "sort": [{"@timestamp": {"order": "desc"}}],
+            "sort": [
+                {"@timestamp": {"order": "desc"}},
+                {"log.offset": {"order": "desc", "missing": "_last"}},
+            ],
             "query": {"bool": {}},
         }
         if must:

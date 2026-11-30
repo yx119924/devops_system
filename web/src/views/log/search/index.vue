@@ -76,7 +76,7 @@
     <div class="log-result">
       <div class="log-meta">
         <template v-if="searched">
-          <span>共 {{ totalExact ? total : '≥ ' + total }} 条日志</span>
+          <span>已显示 {{ logs.length }} 条 / 共 {{ totalExact ? total : '≥ ' + total }} 条</span>
           <span v-if="!totalExact" class="cap-tip">已达 ES 统计上限，实际更多（缩小时间范围可看准）</span>
           <span v-if="activeIndex"> · 索引 <code>{{ activeIndex }}</code></span>
         </template>
@@ -97,6 +97,13 @@
             </div>
           </div>
         </div>
+      </div>
+      <!-- 加载更多：ES 的 from+size 最多翻到 10000 条，到顶后提示缩小范围 -->
+      <div v-if="logs.length" class="load-more">
+        <el-button v-if="hasMore" :loading="loadingMore" @click="loadMore">加载更多</el-button>
+        <span v-else class="load-end">
+          {{ logs.length >= 10000 ? '已达 1 万条上限，请缩小时间范围或加关键字' : '已全部显示' }}
+        </span>
       </div>
     </div>
   </div>
@@ -127,6 +134,16 @@ export default defineComponent({
     const facetLoading = ref(false);
     const facetNotes = ref<string[]>([]);
     const loading = ref(false);
+    // 分页状态（2026-11-30 加「加载更多」）
+    const loadingMore = ref(false);
+    const hasMore = ref(false);
+    // 首次查询直接取 5000 条；「加载更多」每次追加 1000 条（2026-11-30 用户要求）
+    // ★ 首次量大是为了「一眼看到足够的上下文」，代价是首屏渲染偏慢：
+    //   5000 个 .log-item 一次性进 DOM，低配机器会有 1~2 秒卡顿，属预期行为。
+    const INITIAL_SIZE = 5000;
+    const MORE_SIZE = 1000;
+    // ES 的 from+size 默认只允许翻到 10000 条（index.max_result_window）
+    const ES_MAX_WINDOW = 10000;
     const searched = ref(false);
     const total = ref(0);
     const totalExact = ref(true);
@@ -256,6 +273,43 @@ export default defineComponent({
       doSearch();
     };
 
+    /**
+     * 取一页日志。append=true 表示「加载更多」，否则是全新查询（重置列表）。
+     *
+     * ★ from_offset 直接用 `logs.value.length`，**不要**另外维护一个 offset 计数器：
+     *   两个数一旦不同步（比如某次请求中途失败），就会出现跳页或重复 —— 而且不报错。
+     */
+    const fetchLogs = async (append: boolean) => {
+      const pageSize = append ? MORE_SIZE : INITIAL_SIZE;
+      const params: any = {
+        index: indexPattern.value,
+        keyword: keyword.value,
+        level: level.value,
+        size: pageSize,
+        from_offset: append ? logs.value.length : 0,
+      };
+      if (timeRange.value && timeRange.value.length === 2) {
+        params.from = timeRange.value[0];
+        params.to = timeRange.value[1];
+      }
+      // 只在有选择时才带该条件：传空数组会让后端生成空 terms（等于「匹配不到任何东西」）
+      if (hosts.value.length) params.hosts = hosts.value;
+      if (services.value.length) params.services = services.value;
+      const res: any = await SearchLogs(sourceId.value, params);
+      if (res?.code !== 2000) {
+        ElMessage.error(res?.msg || (append ? '加载更多失败' : '查询失败'));
+        return false;
+      }
+      const items = res.data?.logs || [];
+      logs.value = append ? logs.value.concat(items) : items;
+      total.value = res.data?.total ?? 0;
+      totalExact.value = res.data?.total_exact !== false;
+      activeIndex.value = res.data?.index || indexPattern.value;
+      // 还能不能再翻：这一批取满了，且没撞上 ES 的 1 万条翻页上限
+      hasMore.value = items.length === pageSize && logs.value.length < ES_MAX_WINDOW;
+      return true;
+    };
+
     const doSearch = async () => {
       if (!sourceId.value) {
         ElMessage.warning('请先选择 ES 数据源');
@@ -267,34 +321,23 @@ export default defineComponent({
       }
       loading.value = true;
       try {
-        const params: any = {
-          index: indexPattern.value,
-          keyword: keyword.value,
-          level: level.value,
-          size: 100,
-          from_offset: 0,
-        };
-        if (timeRange.value && timeRange.value.length === 2) {
-          params.from = timeRange.value[0];
-          params.to = timeRange.value[1];
-        }
-        // 只在有选择时才带该条件：传空数组会让后端生成空 terms（等于「匹配不到任何东西」）
-        if (hosts.value.length) params.hosts = hosts.value;
-        if (services.value.length) params.services = services.value;
-        const res: any = await SearchLogs(sourceId.value, params);
-        if (res?.code === 2000) {
-          total.value = res.data?.total ?? 0;
-          totalExact.value = res.data?.total_exact !== false;
-          logs.value = res.data?.logs || [];
-          activeIndex.value = res.data?.index || indexPattern.value;
-          searched.value = true;
-        } else {
-          ElMessage.error(res?.msg || '查询失败');
-        }
+        if (await fetchLogs(false)) searched.value = true;
       } catch (e) {
         ElMessage.error('查询异常');
       } finally {
         loading.value = false;
+      }
+    };
+
+    const loadMore = async () => {
+      if (loadingMore.value || !hasMore.value) return;
+      loadingMore.value = true;
+      try {
+        await fetchLogs(true);
+      } catch (e) {
+        ElMessage.error('加载更多异常');
+      } finally {
+        loadingMore.value = false;
       }
     };
 
@@ -318,7 +361,8 @@ export default defineComponent({
       sources, sourceId, indices, indexPattern, indexLoading, activeIndex,
       timeRange, level, keyword, loading, searched, total, totalExact, logs,
       hosts, services, hostOptions, serviceOptions, facetLoading, facetNotes,
-      levels, shortcuts, levelTag, fmtDocs, fmtSize, shortFile, loadIndices, loadFacets, onSourceChange, onIndexChange, doSearch,
+      loadingMore, hasMore,
+      levels, shortcuts, levelTag, fmtDocs, fmtSize, shortFile, loadIndices, loadFacets, onSourceChange, onIndexChange, doSearch, loadMore,
     };
   },
 });
@@ -379,6 +423,15 @@ export default defineComponent({
 .log-list {
   display: flex;
   flex-direction: column;
+}
+.load-more {
+  display: flex;
+  justify-content: center;
+  padding: 16px 0 6px;
+}
+.load-end {
+  font-size: 12px;
+  color: #909399;
 }
 .log-item {
   display: flex;
