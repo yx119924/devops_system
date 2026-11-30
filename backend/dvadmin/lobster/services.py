@@ -1,0 +1,148 @@
+# -*- coding: utf-8 -*-
+"""龙虾系统（研测运协同平台）对接 —— 纯逻辑层
+
+设计约束（改动前请先读）：
+
+1. **本模块不在顶层 import django / requests**，只做字符串与结构处理。
+   这样 ``.work/verify_lobster/test_backend.py`` 才能脱离 Django 离线跑。
+2. **密钥绝不落日志**：对外只暴露 ``mask_secret()`` 的结果，
+   任何 logger 调用都不得带原始 secretBase64。
+3. **对方接口 HTTP 恒 200**（见《外部登录接口文档》第 2 页），
+   成败只能看响应体的 ``code``。因此 ``parse_login_response`` 以 code 为准，
+   不能因为 HTTP 200 就当成功。
+4. 免密模式下 token 会出现在 iframe 的 URL 里，调用方必须保证
+   「对方页面用完立即 history.replaceState 清掉」，否则会留在浏览器历史里。
+"""
+
+from urllib.parse import urlencode
+
+# 对方系统默认地址（可在 conf/env.py 用 LOBSTER_BASE_URL 覆盖）
+DEFAULT_BASE_URL = "http://192.168.0.162:18080"
+
+# 外部免密登录接口路径
+EXTERNAL_LOGIN_PATH = "/api/base/externalLogin"
+
+# token 缓存安全余量：不足 10 分钟就重新取，避免把「马上过期」的 token 发出去
+TOKEN_SAFETY_SECONDS = 600
+
+
+def normalize_base_url(raw):
+    """规整对方系统地址：补 http:// 前缀、去尾部斜杠。空值回落默认地址。"""
+    s = (raw or "").strip()
+    if not s:
+        return DEFAULT_BASE_URL
+    if not s.lower().startswith(("http://", "https://")):
+        s = "http://" + s
+    return s.rstrip("/")
+
+
+def build_login_payload(username, secret_base64):
+    """构造 externalLogin 请求体。
+
+    空用户名或空密钥一律本地抛 ValueError —— 绝不能把空密钥发给对方，
+    那既浪费一次请求，也会把「配置没填」伪装成「凭证无效」，排障时误导人。
+    """
+    u = (username or "").strip()
+    secret = (secret_base64 or "").strip()
+    if not u:
+        raise ValueError("username 不能为空")
+    if not secret:
+        raise ValueError("secretBase64 未配置")
+    return {"username": u, "secretBase64": secret}
+
+
+def parse_login_response(body, http_status=200):
+    """解析 externalLogin 响应。
+
+    返回 ``(ok, token, expires_at_ms, msg)``。
+
+    ★ code=0 但 data 里没有 token，一律判失败：
+      否则前端会拿空 token 去拼 URL，表现为「iframe 白屏 + 无任何报错」。
+    """
+    if http_status != 200:
+        return False, "", 0, "对方返回 HTTP %s" % http_status
+    if not isinstance(body, dict):
+        return False, "", 0, "对方返回的不是 JSON 对象"
+
+    code = body.get("code")
+    if code != 0:
+        msg = body.get("msg") or ("外部登录失败（code=%s）" % code)
+        return False, "", 0, str(msg)
+
+    data = body.get("data") or {}
+    if not isinstance(data, dict):
+        return False, "", 0, "响应 data 结构异常"
+
+    token = str(data.get("token") or "").strip()
+    if not token:
+        return False, "", 0, "响应里没有 token"
+
+    try:
+        expires_at = int(data.get("expiresAt") or 0)
+    except (TypeError, ValueError):
+        expires_at = 0
+
+    return True, token, expires_at, "ok"
+
+
+def build_frame_url(base_url, target_path="", token=None):
+    """拼 iframe 地址。
+
+    两种模式：
+
+    - **无 token（默认）**：直连目标页 ``base/#/layout/xxx``。
+      未登录时 GVA 自己的路由守卫会弹登录页，登录完由它跳回；
+      已登录则直达 —— 所以不必显式打开 ``#/login``。
+    - **有 token（免密）**：走 ``#/external-login?token=..&redirect=..``，
+      前提是对方前端已支持从 query 读 token（否则会停在表单页）。
+    """
+    base = normalize_base_url(base_url)
+    path = (target_path or "").strip()
+    if path and not path.startswith("/"):
+        path = "/" + path
+
+    if token:
+        q = urlencode({"token": token})
+        if path:
+            q = q + "&" + urlencode({"redirect": path})
+        return "%s/#/external-login?%s" % (base, q)
+
+    return "%s/#%s" % (base, path) if path else "%s/#" % base
+
+
+def cache_ttl_seconds(expires_at_ms, now_ms=None, safety=TOKEN_SAFETY_SECONDS):
+    """token 缓存时长 = 剩余有效期 - 安全余量；算不出来或已过期一律返回 0。"""
+    if not expires_at_ms:
+        return 0
+    if now_ms is None:
+        import time
+
+        now_ms = int(time.time() * 1000)
+    remain = int(expires_at_ms) - int(now_ms)
+    ttl = remain // 1000 - safety
+    return ttl if ttl > 0 else 0
+
+
+def resolve_remote_username(local_username, mapping=None):
+    """XwOps 登录名 → 对方系统 username。
+
+    默认同名直通；``mapping`` 里配了才替换（用于两边命名不一致的个例）。
+    """
+    u = (local_username or "").strip()
+    if not u:
+        return ""
+    if isinstance(mapping, dict):
+        mapped = str(mapping.get(u) or "").strip()
+        if mapped:
+            return mapped
+    return u
+
+
+def mask_secret(secret, keep=4):
+    """日志/报错里展示密钥时用：只露首尾各 4 位，中间全星号。"""
+    s = secret or ""
+    if not s:
+        return ""
+    if len(s) <= keep * 2:
+        return "*" * len(s)
+    return s[:keep] + "*" * (len(s) - keep * 2) + s[-keep:]

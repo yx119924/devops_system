@@ -71,6 +71,7 @@ INSTALLED_APPS = [
     "dvadmin.aiagent",
     "dvadmin.release",
     "dvadmin.inspection",
+    "dvadmin.lobster",
 ]
 
 MIDDLEWARE = [
