@@ -80,11 +80,12 @@
     return;
   }
 
-  // 先把地址栏里的 token 清掉（不等跳转，避免被截图或留在历史里）
-  try {
-    history.replaceState(null, '', '/');
-  } catch (e) { /* 忽略 */ }
-
+  // ★ 直接把 /lobster-login#token=.. 换成 /#<目标>：
+  //   路径从 /lobster-login 变到 / 才是真正的页面导航，浏览器才会重新加载；
+  //   location.replace 会替换当前历史记录，带 token 的旧地址不会留下。
+  // ★★ 千万不要先 history.replaceState(null,'','/')：
+  //   那样路径已经变成 /，再 location.replace('/#…') 就只剩 hash 差异，
+  //   浏览器判定为同文档导航、不重新加载 —— 表现是「卡在『正在跳转』，按 F5 才进去」。
   msg.textContent = '登录态已写入，正在跳转…';
   setTimeout(function () {
     location.replace('/#' + to);
