@@ -10,7 +10,7 @@
   1. 找到「监控告警」目录（没有就创建）
   2. 在其中建/更新子菜单「龙虾系统监控」→ 组件 lobster/jump
   3. 把 2 个后端接口登记成 MenuButton（jump / diagnose）
-  4. 给指定角色授菜单 + 按钮权限
+  4. 给角色授菜单 + 按钮权限（**默认给所有角色**，超管跳过）
   可选：--clean-legacy 删除旧的「龙虾系统」目录及其内嵌子菜单
 
 ★ 为什么接口必须登记成 MenuButton（本项目最贵的教训之一）
@@ -26,7 +26,7 @@
 
 参数：
   --dry-run          只打印，不写库
-  --roles admin,ops  指定拿权限的角色（key 或中文名都行），不传则用默认
+  --roles admin,ops  只授权给指定角色（key 或中文名都行）。**不传则授权给所有角色**
   --clean-legacy     删除旧「龙虾系统」目录（含 web_path 以 /lobster 开头的子菜单）
 """
 import os
@@ -69,7 +69,11 @@ BUTTONS = [
     (CHILD_MENU["name"], "环境诊断", "lobster:Diagnose", "/api/lobster/diagnose/", GET),
 ]
 
-DEFAULT_ROLE_HINTS = ("超级管理员", "管理员", "运维")
+# ★ 默认给**所有角色**授权。
+#   2026-12-01 踩过：原来只给了「管理员/运维」，开发角色登录后侧边栏根本没有这个菜单，
+#   表现为「菜单没出现」，而不是报错 —— 极难往权限上想。这个页面本来就是全组可看，
+#   所以默认全给，需要收窄时用 --roles 显式指定。
+SUPER_ROLE_NAMES = ("超级管理员",)
 
 
 def _parse_roles(argv):
@@ -214,16 +218,18 @@ def main():
         roles = list(Role.objects.filter(key__in=wanted)) + list(Role.objects.filter(name__in=wanted))
         seen = set()
         roles = [r for r in roles if not (r.id in seen or seen.add(r.id))]
+        print("[范围] 仅授权 --roles 指定的角色：%s" % ", ".join(r.name or r.key for r in roles))
     else:
-        roles = list(Role.objects.filter(name__in=DEFAULT_ROLE_HINTS)) + \
-                list(Role.objects.filter(key__in=("admin", "ops")))
+        # 默认全部角色（超管在下面跳过，它天然全通）
+        roles = list(Role.objects.all())
+        print("[范围] 默认授权给全部 %d 个角色（可用 --roles 收窄）" % len(roles))
 
     if not roles:
         print("[warn] 没匹配到任何角色，跳过授权。请用 --roles 指定，例如 --roles admin,ops")
         return
 
     for role in roles:
-        if role.name == "超级管理员" or role.key == "superadmin":
+        if (role.name or "") in SUPER_ROLE_NAMES or (role.key or "") == "superadmin":
             print("[skip] 角色「%s」是超管，天然全通，无需授权" % (role.name or role.key))
             continue
         if menu is not None:
