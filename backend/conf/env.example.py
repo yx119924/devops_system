@@ -104,18 +104,22 @@ LOGIN_NO_CAPTCHA_AUTH = False       # 正式环境建议保留验证码
 #      （含对方 admin）身份登录。它只能存在本文件（已 .gitignore），
 #      严禁写进前端代码、URL、日志、Git 仓库、聊天记录。
 #      views.py 打印它时只走 services.mask_secret()。
-LOBSTER_BASE_URL = "http://192.168.0.162:18080"
-LOBSTER_SECRET_BASE64 = ""
+# ★★★ 地址与密钥**统一从 .env 读取**（docker compose 注入的环境变量），
+#     代码里不再写死副本。改值请改 `~/aichem/xwops/.env`，然后：
+#       docker compose up -d dvadmin3-django     ← 必须是 up -d，restart 不重读 environment
+#     本文件只保留「怎么读」，不要在这里写死 url/密钥。
+# ★★★ LOBSTER_SECRET_BASE64 是对方系统的**全局共享密钥**，能冒充任意用户（含 admin）。
+#     严禁进前端代码 / URL / 日志 / Git 仓库 / 聊天记录。
+# ★ LOBSTER_SSO_MODE 默认 false：对方前端支持从 URL 读 token 后再置 true。
+LOBSTER_BASE_URL = os.environ.get("LOBSTER_BASE_URL", "")
+LOBSTER_SECRET_BASE64 = os.environ.get("LOBSTER_SECRET_BASE64", "")
+LOBSTER_SSO_MODE = str(os.environ.get("LOBSTER_SSO_MODE", "false")).strip().lower() in (
+    "1", "true", "yes", "on")
 
-# ★ 免密开关，默认 False（安全默认值）。
-#   False ⇒ 前端直连目标页，未登录时由对方路由守卫弹登录页，用户登一次（7 天有效）；
-#   True  ⇒ 后端用当前登录用户换 JWT，前端走 #/external-login?token=...
-#   ★ 置 True 的前提：对方前端已支持从 URL query 读取 token 并写入本地存储。
-#     对方未改造就打开，表现为「iframe 停在空的 external-login 表单页」。
-LOBSTER_SSO_MODE = False
-
-# 请求对方接口的超时（秒）。内网正常 <1s，给 8s 足够。
-LOBSTER_TIMEOUT = 8
+try:
+    LOBSTER_TIMEOUT = int(os.environ.get("LOBSTER_TIMEOUT") or 8)
+except (TypeError, ValueError):
+    LOBSTER_TIMEOUT = 8
 
 # XwOps 登录名 → 对方 username。默认同名直通，只有命名不一致的个例才需要配。
 #   例：LOBSTER_USER_MAP = {"ye.xiang": "yexiang"}

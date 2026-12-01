@@ -16,9 +16,6 @@
 
 from urllib.parse import urlencode
 
-# 对方系统默认地址（可在 conf/env.py 用 LOBSTER_BASE_URL 覆盖）
-DEFAULT_BASE_URL = "http://192.168.0.162:18080"
-
 # 外部免密登录接口路径
 EXTERNAL_LOGIN_PATH = "/api/base/externalLogin"
 
@@ -27,10 +24,16 @@ TOKEN_SAFETY_SECONDS = 600
 
 
 def normalize_base_url(raw):
-    """规整对方系统地址：补 http:// 前缀、去尾部斜杠。空值回落默认地址。"""
+    """规整对方系统地址：补 http:// 前缀、去尾部斜杠。
+
+    ★ 地址**不在代码里写死**，唯一来源是 `.env` 的 `LOBSTER_BASE_URL`
+      （经 conf/env.py 读进 settings）。
+      空值一律返回空串，由调用方给出明确提示 —— 刻意不回落硬编码默认值，
+      否则「改了 .env 却没生效」时会静默连到旧地址，比直接报错更难查。
+    """
     s = (raw or "").strip()
     if not s:
-        return DEFAULT_BASE_URL
+        return ""
     if not s.lower().startswith(("http://", "https://")):
         s = "http://" + s
     return s.rstrip("/")

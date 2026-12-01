@@ -60,6 +60,13 @@ services:
       TZ: Asia/Shanghai
       # 告警 Webhook 的 Bearer 密钥（也可改为写在 conf/env.py 里，两者取其一）
       ALERT_WEBHOOK_SECRET: ${ALERT_WEBHOOK_SECRET:-}
+      # 龙虾系统（研测运协同）—— 地址/密钥统一从 .env 读，代码里不写死。
+      # ★ 改这几项后必须 `docker compose up -d dvadmin3-django`（重建容器），
+      #   只 restart 不会重新读取 environment。
+      LOBSTER_BASE_URL: ${LOBSTER_BASE_URL:-}
+      LOBSTER_SECRET_BASE64: ${LOBSTER_SECRET_BASE64:-}
+      LOBSTER_SSO_MODE: ${LOBSTER_SSO_MODE:-false}
+      LOBSTER_TIMEOUT: ${LOBSTER_TIMEOUT:-8}
     volumes:
       # ★ 业务代码挂载（镜像内不含代码，只有依赖）—— 改 Python 后重启容器即生效
       - ./backend:/backend

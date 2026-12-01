@@ -5,10 +5,11 @@
  * ★ `target` 是对方系统的 hash 路由（即浏览器地址里的 #/layout/xxx 那一段）。
  *   对方原始写法是 `layout/xxx`（不带前导斜杠），这里统一补成 `/layout/xxx`，
  *   与后端 build_frame_url 的拼接口径保持一致。
+ *
+ * ★★ 对方系统地址**不在前端保存**：完整 URL 由后端 /lobster/sso-token/ 拼好返回，
+ *    唯一配置源是 `.env` 的 LOBSTER_BASE_URL。这样换地址只改一处，不会出现
+ *    「前端还指着旧地址」这种前后端各存一份、改一处漏一处的问题。
  */
-
-/** 对方系统地址（改端口/域名只改这一处） */
-export const LOBSTER_BASE_URL = 'http://192.168.0.162:18080';
 
 /** 一级目录的路由地址，与菜单表里的 web_path 对应 */
 export const LOBSTER_MENU_ROOT = '/lobster';

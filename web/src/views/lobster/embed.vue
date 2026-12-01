@@ -45,7 +45,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { ElMessage } from 'element-plus';
 import { DiagnoseLobster, GetLobsterFrame } from './api';
-import { LOBSTER_BASE_URL, resolveLobsterPage } from './config';
+import { resolveLobsterPage } from './config';
 
 const PLACEHOLDER_TARGET = '/layout/dashboard';
 
@@ -59,11 +59,6 @@ const error = ref('');
 const page = computed(() => resolveLobsterPage(route.path));
 const pageTitle = computed(() => page.value?.title || '龙虾系统');
 const isPlaceholder = computed(() => !!page.value && page.value.target === PLACEHOLDER_TARGET);
-
-/** 兜底地址：后端拿不到时直接连目标页，未登录由对方自己的守卫处理 */
-function fallbackUrl(target: string) {
-  return `${LOBSTER_BASE_URL}/#${target}`;
-}
 
 async function load() {
   const p = page.value;
@@ -84,14 +79,16 @@ async function load() {
       mode.value = res.data.mode === 'sso' ? 'sso' : 'login';
       reason.value = res.data.mode === 'sso' ? '' : res.data.reason || '';
     } else {
-      src.value = fallbackUrl(p.target);
+      // ★ 后端拿不到地址就明确报错，不再拿前端常量硬跳 ——
+      //   地址的唯一来源是 .env，前端自己存一份迟早会和后端不一致。
       mode.value = 'login';
-      reason.value = res?.msg || '后端未返回地址，已直连';
+      reason.value = '';
+      error.value = res?.msg || '后端未返回访问地址';
     }
-  } catch (e: any) {
-    src.value = fallbackUrl(p.target);
+  } catch {
     mode.value = 'login';
-    reason.value = '接口异常，已直连目标页';
+    reason.value = '';
+    error.value = '获取访问地址失败，请检查后端服务是否正常';
   } finally {
     loading.value = false;
   }

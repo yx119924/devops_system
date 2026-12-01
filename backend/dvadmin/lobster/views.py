@@ -17,7 +17,7 @@ import time
 from django.conf import settings
 from rest_framework.decorators import api_view
 
-from dvadmin.utils.json_response import DetailResponse
+from dvadmin.utils.json_response import DetailResponse, ErrorResponse
 
 from .services import (
     EXTERNAL_LOGIN_PATH,
@@ -84,12 +84,16 @@ def _cache_set(key, val, ttl):
 
 def _conf():
     """集中读取配置，缺项一律给安全默认值（避免 settings 里没写就 AttributeError）。"""
+    try:
+        timeout = int(getattr(settings, "LOBSTER_TIMEOUT", 8) or 8)
+    except (TypeError, ValueError):
+        timeout = 8
     return {
         "base": normalize_base_url(getattr(settings, "LOBSTER_BASE_URL", "")),
         "enabled": bool(getattr(settings, "LOBSTER_SSO_MODE", False)),
         "secret": str(getattr(settings, "LOBSTER_SECRET_BASE64", "") or ""),
         "mapping": getattr(settings, "LOBSTER_USER_MAP", {}) or {},
-        "timeout": int(getattr(settings, "LOBSTER_TIMEOUT", 8) or 8),
+        "timeout": timeout,
     }
 
 
@@ -142,6 +146,12 @@ def sso_token(request):
                 "reason": reason,
             }
         )
+
+    # ★ 地址是唯一必填项：.env 里没配就什么也拼不出来，必须明确报错，
+    #   不能静默返回一个 "/#/layout/xxx" 这种没有主机的地址。
+    if not base:
+        logger.error("龙虾系统：未配置 LOBSTER_BASE_URL（检查 .env 与 compose 的 environment）")
+        return ErrorResponse(msg="后端未配置龙虾系统地址（.env 的 LOBSTER_BASE_URL）")
 
     if not conf["enabled"]:
         return _fallback("免密模式未启用（对方前端尚未支持 token 参数）")
