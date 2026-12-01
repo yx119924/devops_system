@@ -121,6 +121,26 @@ try:
 except (TypeError, ValueError):
     LOBSTER_TIMEOUT = 8
 
+# 对方「自动登录」的两种实现，由 LOBSTER_LOGIN_PAGE 是否为空决定：
+#   留空（默认）→ 入口拦截模式，跳转地址形如：
+#       {LOBSTER_BASE_URL}/?username=xxx&secretBase64=xxx#/layout/dashboard
+#       ★ 需对方在 App 启动入口读 location.search 完成登录（用户完全无感）
+#   填值（如 /external-login.html）→ 跳板页模式，跳转地址形如：
+#       {LOBSTER_BASE_URL}/external-login.html?username=xxx&secretBase64=xxx&redirect=/layout/dashboard
+#       ★ 需对方在该页面静默登录后 location.replace(redirect)
+LOBSTER_LOGIN_PAGE = os.environ.get("LOBSTER_LOGIN_PAGE", "")
+
+# 登录完成后落到对方哪个页面（hash 路由）。留空用 services.py 的 /layout/dashboard。
+LOBSTER_TARGET_PATH = os.environ.get("LOBSTER_TARGET_PATH", "")
+
+# 同源中转地址（★ 推荐形态，2026-12-01 起）。
+# 由 nginx 的 8081 server 块把对方系统整站反代过来，中转页与之同源，
+# 因此能直接写对方要读的 localStorage —— **不需要对方改任何代码**。
+#   留空 → 自动推导为 http://<当前访问主机名>:<LOBSTER_PORTAL_PORT>
+#   填值 → 例 http://192.168.0.163:8081
+LOBSTER_PORTAL_BASE = os.environ.get("LOBSTER_PORTAL_BASE", "")
+LOBSTER_PORTAL_PORT = os.environ.get("LOBSTER_PORTAL_PORT", "8081")
+
 # XwOps 登录名 → 对方 username。默认同名直通，只有命名不一致的个例才需要配。
 #   例：LOBSTER_USER_MAP = {"ye.xiang": "yexiang"}
 LOBSTER_USER_MAP = {}

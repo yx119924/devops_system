@@ -1,11 +1,11 @@
 import { request } from '/@/utils/service';
 
-/** 取 iframe 地址：免密可用走 sso，不可用自动降级为直连目标页 */
-export function GetLobsterFrame(path: string) {
-  return request({ url: '/lobster/sso-token/', method: 'get', params: { path } });
+/** 取「跳转到对方系统并自动登录」的地址（点菜单 → 新标签打开） */
+export function GetLobsterJump(redirect = '') {
+  return request({ url: '/lobster/jump/', method: 'get', params: redirect ? { redirect } : {} });
 }
 
-/** 配置自检：是否开了免密、密钥是否配了（不回传密钥原文） */
+/** 配置自检：地址/登录页/密钥是否配好（不回传密钥原文） */
 export function DiagnoseLobster() {
   return request({ url: '/lobster/diagnose/', method: 'get' });
 }

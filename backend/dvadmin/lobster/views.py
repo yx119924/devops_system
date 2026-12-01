@@ -22,7 +22,9 @@ from dvadmin.utils.json_response import DetailResponse, ErrorResponse
 from .services import (
     EXTERNAL_LOGIN_PATH,
     build_frame_url,
+    build_jump_url,
     build_login_payload,
+    build_portal_url,
     cache_ttl_seconds,
     mask_secret,
     normalize_base_url,
@@ -94,6 +96,9 @@ def _conf():
         "secret": str(getattr(settings, "LOBSTER_SECRET_BASE64", "") or ""),
         "mapping": getattr(settings, "LOBSTER_USER_MAP", {}) or {},
         "timeout": timeout,
+        "login_page": str(getattr(settings, "LOBSTER_LOGIN_PAGE", "") or "").strip(),
+        "target_path": str(getattr(settings, "LOBSTER_TARGET_PATH", "") or "").strip(),
+        "portal_base": str(getattr(settings, "LOBSTER_PORTAL_BASE", "") or "").strip(),
     }
 
 
@@ -197,6 +202,87 @@ def sso_token(request):
     )
 
 
+def _guess_portal_base(request):
+    """没显式配 LOBSTER_PORTAL_BASE 时，用「当前访问的主机名 + 中转端口」推导。
+
+    例：浏览器访问 http://192.168.0.163:8080/ → 推导出 http://192.168.0.163:8081
+    """
+    try:
+        host = (request.get_host() or "").split(":")[0]
+        port = int(getattr(settings, "LOBSTER_PORTAL_PORT", 8081) or 8081)
+        if host:
+            return "http://%s:%d" % (host, port)
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _jump_direct(conf, remote_user):
+    """回落形态：直接跳对方系统（用户可能要手工登录一次）。"""
+    return DetailResponse(
+        data={
+            "mode": "direct",
+            "url": build_jump_url(
+                conf["base"], remote_user, conf["secret"],
+                target_path=conf["target_path"], login_page=conf["login_page"],
+            ),
+            "username": remote_user,
+        }
+    )
+
+
+@api_view(["GET"])
+def jump(request):
+    """返回「跳转地址」，前端用 window.open 打开。
+
+    优先走**同源中转**（推荐）：
+        后端按当前登录人换 JWT → 拼 http://<本机>:8081/lobster-login#token=..&to=..
+        中转页写入 localStorage 后跳对方首页。
+        因为它与 nginx 反代的对方站点同源，所以**不需要对方改任何代码**。
+
+    回落：没配 secret / 换 token 失败时，退回「直接跳对方」的旧形态。
+
+    ★ 日志只记 username 与模式，**不记完整 URL**（里面带 token / secret）。
+    """
+    conf = _conf()
+    if not conf["base"]:
+        logger.error("龙虾系统：未配置 LOBSTER_BASE_URL（检查 .env 与 compose 的 environment）")
+        return ErrorResponse(msg="后端未配置龙虾系统地址（.env 的 LOBSTER_BASE_URL）")
+
+    local_user = getattr(request.user, "username", "") or ""
+    remote_user = resolve_remote_username(local_user, conf["mapping"])
+    if not remote_user:
+        return ErrorResponse(msg="当前账号没有对应的龙虾系统用户名")
+
+    portal = conf["portal_base"] or _guess_portal_base(request)
+
+    if portal and conf["secret"]:
+        token = _cache_get(CACHE_PREFIX + remote_user)
+        if token:
+            logger.info("龙虾系统：跳转（portal/缓存）user=%s", remote_user)
+            return DetailResponse(data={
+                "mode": "portal",
+                "url": build_portal_url(portal, token, conf["target_path"]),
+                "username": remote_user,
+            })
+
+        ok, token, expires_at, msg = _fetch_token(
+            conf["base"], remote_user, conf["secret"], conf["timeout"]
+        )
+        if ok:
+            _cache_set(CACHE_PREFIX + remote_user, token, cache_ttl_seconds(expires_at))
+            logger.info("龙虾系统：跳转（portal/新签发）user=%s", remote_user)
+            return DetailResponse(data={
+                "mode": "portal",
+                "url": build_portal_url(portal, token, conf["target_path"]),
+                "username": remote_user,
+            })
+
+        logger.warning("龙虾系统：换 token 失败，回落直接跳转 user=%s msg=%s", remote_user, msg)
+
+    return _jump_direct(conf, remote_user)
+
+
 @api_view(["GET"])
 def sso_diagnose(request):
     """配置自检（不调用对方接口、不返回密钥原文），供排障用。"""
@@ -204,6 +290,8 @@ def sso_diagnose(request):
     return DetailResponse(
         data={
             "baseUrl": conf["base"],
+            "loginPage": conf["login_page"] or "(空 = 入口拦截模式)",
+            "targetPath": conf["target_path"] or "(默认 /layout/dashboard)",
             "ssoMode": conf["enabled"],
             "secretConfigured": bool(conf["secret"]),
             "secretMasked": mask_secret(conf["secret"]),

@@ -30,12 +30,17 @@ services:
     container_name: dvadmin3-web
     ports:
       - "8080:8080"                    # 对外访问入口 http://<服务器IP>:8080
+      # ★ 龙虾系统同源中转端口：整站反代对方系统，供登录中转页写 localStorage。
+      #   必须是独立端口 —— 与 8080 共用会撞 /assets/ 与 /api/ 两套路径。
+      - "8081:8081"
     environment:
       TZ: Asia/Shanghai
     volumes:
       # ★ 必须挂载：镜像内的 my.conf 里 proxy_pass 指向的是构建时的旧容器 IP，
       #   靠这里挂载仓库中的配置覆盖，才能与下方 networks 里的静态 IP 一致。
       - ./docker_env/nginx/my.conf:/etc/nginx/conf.d/my.conf
+      # 龙虾系统登录中转页（与反代站点同源，负责写 localStorage['token']）
+      - ./docker_env/nginx/lobster-login.html:/usr/share/nginx/html/lobster-login.html:ro
       - ./backend/media:/backend/media
     restart: always
     networks:
@@ -67,6 +72,10 @@ services:
       LOBSTER_SECRET_BASE64: ${LOBSTER_SECRET_BASE64:-}
       LOBSTER_SSO_MODE: ${LOBSTER_SSO_MODE:-false}
       LOBSTER_TIMEOUT: ${LOBSTER_TIMEOUT:-8}
+      LOBSTER_LOGIN_PAGE: ${LOBSTER_LOGIN_PAGE:-}
+      LOBSTER_TARGET_PATH: ${LOBSTER_TARGET_PATH:-}
+      LOBSTER_PORTAL_BASE: ${LOBSTER_PORTAL_BASE:-}
+      LOBSTER_PORTAL_PORT: ${LOBSTER_PORTAL_PORT:-8081}
     volumes:
       # ★ 业务代码挂载（镜像内不含代码，只有依赖）—— 改 Python 后重启容器即生效
       - ./backend:/backend

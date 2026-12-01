@@ -19,6 +19,9 @@ from urllib.parse import urlencode
 # 外部免密登录接口路径
 EXTERNAL_LOGIN_PATH = "/api/base/externalLogin"
 
+# 登录完成后落到对方哪个页面（hash 路由，可在 .env 用 LOBSTER_TARGET_PATH 覆盖）
+DEFAULT_TARGET_PATH = "/layout/dashboard"
+
 # token 缓存安全余量：不足 10 分钟就重新取，避免把「马上过期」的 token 发出去
 TOKEN_SAFETY_SECONDS = 600
 
@@ -89,7 +92,7 @@ def parse_login_response(body, http_status=200):
 
 
 def build_frame_url(base_url, target_path="", token=None):
-    """拼 iframe 地址。
+    """拼 iframe 地址（保留：免密模式仍可能用到）。
 
     两种模式：
 
@@ -111,6 +114,72 @@ def build_frame_url(base_url, target_path="", token=None):
         return "%s/#/external-login?%s" % (base, q)
 
     return "%s/#%s" % (base, path) if path else "%s/#" % base
+
+
+def build_portal_url(portal_base, token, target_path=""):
+    """拼「本机同源中转页」的地址（推荐形态，2026-12-01）。
+
+    形如：``http://192.168.0.163:8081/lobster-login#token=<JWT>&to=%2Flayout%2Fdashboard``
+
+    ★ token 放在 **hash** 里，而不是 query：
+      hash 不会随请求发给服务器，因此不会出现在 nginx 访问日志里；
+      页面用 history.replaceState 立即清掉，也不会留在浏览器历史。
+    ★ 中转页与 nginx 反代的对方站点同源（同一个 8081），
+      所以它能直接写对方要读的那个 localStorage —— 全程不需要对方改代码。
+    """
+    base = normalize_base_url(portal_base)
+    path = (target_path or DEFAULT_TARGET_PATH).strip()
+    if path and not path.startswith("/"):
+        path = "/" + path
+
+    params = {"token": token}
+    if path:
+        params["to"] = path
+    return "%s/lobster-login#%s" % (base, urlencode(params))
+
+
+def build_jump_url(base_url, username, secret=None, target_path="",
+                   login_page="", redirect=""):
+    """拼「跳转到对方系统并自动登录」的完整地址。
+
+    支持两种对方实现（由 login_page 是否为空决定），两者都需要对方前端配合：
+
+    **A. 入口拦截模式（login_page 为空，推荐）**
+        {base}/?username=..&secretBase64=..#/layout/dashboard
+        ★ 注意参数在 `#` **之前** —— 这样对方在 App 启动时读 `location.search`
+          就能拿到；若放在 `#` 之后就是 hash 里的 query，`location.search` 读不到。
+        对方改造点：App 启动入口判断 `location.search` 有无 username/secret，
+        有则换取 token 写本地存储，然后正常渲染首页。
+
+    **B. 跳板页模式（login_page 形如 /external-login.html）**
+        {base}{login_page}?username=..&secretBase64=..&redirect=/layout/dashboard
+        对方改造点：在这个页面里静默完成登录，然后 location.replace(redirect)。
+
+    ★★★ 安全提示：本函数会把 `secretBase64` 放进 URL（2026-12-01 过渡决定），
+        它会出现在地址栏与浏览器历史里。正式方案应改为「后端签发一次性 token」，
+        届时只改本函数，调用方无需改动。
+    """
+    base = normalize_base_url(base_url)
+    path = (target_path or DEFAULT_TARGET_PATH).strip()
+    if path and not path.startswith("/"):
+        path = "/" + path
+
+    params = {"username": (username or "").strip()}
+    if secret:
+        params["secretBase64"] = secret
+
+    page = (login_page or "").strip()
+    if page:
+        # 跳板页模式：参数放页面路径后，目标放 redirect
+        if not page.startswith("/"):
+            page = "/" + page
+        if path:
+            params["redirect"] = path
+        return "%s%s?%s" % (base, page, urlencode(params))
+
+    # 入口拦截模式：参数在 # 之前，目标作为 hash 路由
+    q = urlencode(params)
+    return "%s/?%s#%s" % (base, q, path) if path else "%s/?%s" % (base, q)
 
 
 def cache_ttl_seconds(expires_at_ms, now_ms=None, safety=TOKEN_SAFETY_SECONDS):
