@@ -82,6 +82,8 @@ export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOp
         idc: {
           title: '机房',
           type: 'dict-select',
+          // 搜索用 idc=<id> 精确过滤，后端 filter_fields 已含 idc，无需改后端
+          search: { show: true, component: { placeholder: '请选择机房', clearable: true } },
           dict: dict({
             url: '/cmdb/idc/all/',
             value: 'id',
