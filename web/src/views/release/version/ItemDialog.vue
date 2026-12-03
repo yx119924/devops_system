@@ -106,13 +106,13 @@
 			<el-select
 				v-model="copyFromId"
 				filterable
-				placeholder="选择源版本（通常是上一版）"
+				placeholder="选择源版本（按 版本号 · 环境 / 实验室 区分）"
 				style="width: 100%; margin-top: 16px"
 			>
 				<el-option
 					v-for="v in versionOptions"
 					:key="v.id"
-					:label="`${v.version_no}（${v.operator || '未填发布人'}）`"
+					:label="versionLabel(v)"
 					:value="v.id"
 				/>
 			</el-select>
@@ -258,6 +258,18 @@ async function remove(row: any) {
 	await loadItems();
 	emit('changed');
 	ElMessage.success('已删除');
+}
+
+/**
+ * 复制源的下拉文案。
+ * ★ 同一个版本号会对应多个「环境 / 实验室」—— v2.3.5.0 可能同时存在
+ *   校内-云总控、校外-A客户、校内-中心… 只显示版本号根本分不清复制的是哪一条。
+ *   三段都带上；环境/实验室为空时写「未填」，避免两条空 label 看起来一模一样。
+ */
+function versionLabel(v: any) {
+	const env = v.environment || '未填环境';
+	const lab = v.lab || '未填实验室';
+	return `${v.version_no} · ${env} / ${lab}`;
 }
 
 async function openCopy() {
