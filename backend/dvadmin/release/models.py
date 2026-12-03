@@ -28,6 +28,7 @@
 库里存的地址在服务器换网段后会过期，照它连就是「改了资产却还在往旧 IP 发」。
 """
 from django.db import models
+from django.utils import timezone
 
 from dvadmin.utils.models import CoreModel
 
@@ -291,3 +292,78 @@ class PipelineNodeRun(CoreModel):
 
     def __str__(self):
         return "run=%s seq=%s %s" % (self.run_id, self.seq, self.status)
+
+
+# ===========================================================================
+# 版本记录（发布台账）—— 与流水线执行**完全独立**，两者不产生任何关联
+# ===========================================================================
+#
+# 它只回答一个问题：**v2.3.0.0 这一版，每个服务分别是哪个镜像、哪个 SQL 版本、
+# 哪个配置版本**。除此之外不承担任何职责 —— 不调 Harbor、不拉 Git、
+# 不校验 digest、不驱动部署。
+#
+# ★ 为什么必须是「全量快照」而不是「只记变更」
+#   回滚到 v2.3.0.0 时，需要知道**当时 file 是哪个版本**。若只记变更行，
+#   回滚时只能拿"现在的 file 版本"去凑 —— 而它可能早就不是当时那个了。
+#   `is_changed` 只用于「部署时跳过无需重启的服务」与事后审计，
+#   不参与"这一版包含哪些服务"的判定。
+VERSION_STATUS_CHOICES = (
+    ("released", "已发布"),
+    ("rolled_back", "已回滚"),
+)
+
+
+class ReleaseVersion(CoreModel):
+    """一个发布版本（一批服务的制品快照）。"""
+
+    version_no = models.CharField(max_length=64, unique=True, verbose_name="版本号",
+                                  help_text="如 v2.3.0.0，全局唯一")
+    release_date = models.DateTimeField(verbose_name="发布时间", default=timezone.now,
+                                        help_text="实际或计划发布时间")
+    operator = models.CharField(max_length=64, verbose_name="发布人", default="", blank=True,
+                                help_text="发布负责人")
+    status = models.CharField(max_length=20, choices=VERSION_STATUS_CHOICES, default="released",
+                              verbose_name="状态", help_text="已发布 / 已回滚")
+    note = models.TextField(verbose_name="备注", null=True, blank=True,
+                            help_text="发布说明、关联需求单号等")
+
+    class Meta:
+        db_table = "release_version"
+        verbose_name = "版本记录"
+        verbose_name_plural = verbose_name
+        ordering = ["-release_date", "-id"]
+
+    def __str__(self):
+        return self.version_no
+
+
+class ReleaseVersionItem(CoreModel):
+    """版本明细：一行 = 一个版本 × 一个服务。
+
+    `image` 存**完整镜像地址**（含 tag），不拆 repo/tag —— 纯记录场景下，
+    拆开只会让填写更麻烦；将来要拆，写个迁移从最后一个 `:` 后面切即可。
+    """
+
+    version = models.ForeignKey(to=ReleaseVersion, on_delete=models.CASCADE, db_constraint=False,
+                                related_name="items", verbose_name="版本", help_text="所属版本")
+    service_name = models.CharField(max_length=64, verbose_name="服务名",
+                                    help_text="如 auth / base / file")
+    image = models.CharField(max_length=255, verbose_name="镜像", help_text="完整地址，含 tag")
+    sql_version = models.CharField(max_length=64, verbose_name="SQL 版本", blank=True, default="",
+                                   help_text="该服务的 SQL 水位线；本版未变更时沿用上一版的值")
+    config_version = models.CharField(max_length=64, verbose_name="配置版本", blank=True, default="",
+                                      help_text="配置标识，可留空")
+    is_changed = models.BooleanField(default=True, verbose_name="本次变更",
+                                     help_text="False = 本版未升级，沿用上一版")
+    sort = models.IntegerField(default=1, verbose_name="显示排序", help_text="显示排序")
+
+    class Meta:
+        db_table = "release_version_item"
+        verbose_name = "版本明细"
+        verbose_name_plural = verbose_name
+        ordering = ["sort", "id"]
+        # ★ 同一版本下服务名不能重复：重复行会让「按版本取全量记录」出现二义
+        unique_together = (("version", "service_name"),)
+
+    def __str__(self):
+        return "%s / %s" % (self.version_id, self.service_name)

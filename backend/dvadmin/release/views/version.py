@@ -1,0 +1,308 @@
+# -*- coding: utf-8 -*-
+"""版本记录（发布台账）ViewSet。
+
+端点清单（★ 每个 @action 都要在 `register_release_version.py` 里逐条登记 MenuButton）：
+
+==============================================================  ==================================
+``GET/POST/PUT/DELETE /api/release/version/``                   版本 CRUD
+``GET    /api/release/version/manifest/?version_no=v2.3.0.0``   按版本号取**全量记录**
+``GET    /api/release/version/service_options/``                服务名下拉候选
+``POST   /api/release/version/{id}/copy_items/``                从其他版本复制明细
+``GET/POST/PUT/DELETE /api/release/version_item/``              明细 CRUD
+==============================================================  ==================================
+
+★ 这个模块**不连任何外部系统**：不调 Harbor、不拉 Git、不校验 digest、不触发部署。
+  它只是一张台账。所有"自动"都发生在浏览器里（从上一版复制），不在服务端。
+
+★ 为什么 `disable_dept_scope = True`
+  DVAdmin 的 `DataLevelPermissionMargeFilter` 对「没有 dept_id 的用户」会 `none()`，
+  把用户自己建的数据也掏空（表现为"页面空白，库里数据完好"）。
+  台账是全团队共享的，本就不该按部门切分。同款先例：`release/views/pipeline.py`。
+"""
+from django.db import IntegrityError, transaction
+from django.db.models import Count, Q
+from rest_framework import serializers
+from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.validators import UniqueValidator
+
+from dvadmin.release.models import (
+    VERSION_STATUS_CHOICES, ReleaseVersion, ReleaseVersionItem,
+)
+from dvadmin.release import version_logic as vlogic
+from dvadmin.utils.json_response import DetailResponse, SuccessResponse
+from dvadmin.utils.serializers import CustomModelSerializer
+from dvadmin.utils.viewset import CustomModelViewSet
+
+
+# ===========================================================================
+# 序列化器
+# ===========================================================================
+class ReleaseVersionSerializer(CustomModelSerializer):
+    """版本主表。`item_total` / `item_changed` 来自 `get_queryset` 的 annotate。"""
+
+    version_no = serializers.CharField(
+        max_length=64,
+        validators=[UniqueValidator(queryset=ReleaseVersion.objects.all(),
+                                    message='该版本号已存在，请勿重复登记')],
+    )
+    item_total = serializers.SerializerMethodField()
+    item_changed = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ReleaseVersion
+        fields = '__all__'
+        read_only_fields = ['id']
+
+    def get_item_total(self, obj):
+        # ★ 列表页走 annotate（一次查询）；单条详情没有注解时退回 count()
+        if hasattr(obj, 'item_total'):
+            return obj.item_total
+        return obj.items.count()
+
+    def get_item_changed(self, obj):
+        if hasattr(obj, 'item_changed'):
+            return obj.item_changed
+        return obj.items.filter(is_changed=True).count()
+
+    def to_internal_value(self, data):
+        """★ 归一化必须在 `super()` **之前**做。
+
+        `UniqueValidator` 挂在字段上，是在字段级校验阶段跑的。如果只在
+        `validate_version_no` 里 trim，查重用的还是「带空格的原文」——
+        查不到 → 放行 → 插入时撞 DB 唯一索引 → IntegrityError → 500。
+        版本号是粘贴进来的，带首尾空格几乎是必然，这条路径一定会被走到。
+        """
+        if isinstance(data, dict) and 'version_no' in data:
+            data = data.copy()
+            data['version_no'] = vlogic.normalize_version_no(data.get('version_no'))
+        return super().to_internal_value(data)
+
+    def validate_version_no(self, value):
+        normalized = vlogic.normalize_version_no(value)
+        if not normalized:
+            raise ValidationError('版本号不能为空')
+        return normalized
+
+
+class ReleaseVersionItemSerializer(CustomModelSerializer):
+    """版本明细。唯一性在 `validate` 里手工判 —— 要给出中文提示与"重复了哪个"。"""
+
+    service_name = serializers.CharField(max_length=64)
+
+    class Meta:
+        model = ReleaseVersionItem
+        fields = '__all__'
+        read_only_fields = ['id']
+
+    def validate_service_name(self, value):
+        name = vlogic.clean_text(value, vlogic.SERVICE_NAME_MAX)
+        if not name:
+            raise ValidationError('服务名不能为空')
+        return name
+
+    def validate_image(self, value):
+        image = vlogic.clean_text(value, vlogic.IMAGE_MAX)
+        if not image:
+            raise ValidationError('镜像地址不能为空')
+        return image
+
+    def validate(self, attrs):
+        version = attrs.get('version') or getattr(self.instance, 'version', None)
+        name = attrs.get('service_name') or getattr(self.instance, 'service_name', '')
+        if version and name:
+            qs = ReleaseVersionItem.objects.filter(version=version, service_name=name)
+            if self.instance is not None:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise ValidationError(
+                    {'service_name': '该版本下已存在服务「%s」，同一版本内服务名不能重复' % name})
+        return attrs
+
+
+# ===========================================================================
+# 主表
+# ===========================================================================
+class ReleaseVersionViewSet(CustomModelViewSet):
+    """版本记录"""
+
+    queryset = ReleaseVersion.objects.all()
+    serializer_class = ReleaseVersionSerializer
+    search_fields = ['version_no', 'operator', 'note']
+    filter_fields = ['status', 'operator']
+    http_method_names = ['get', 'post', 'put', 'delete', 'head', 'options']
+    disable_dept_scope = True
+
+    def get_queryset(self):
+        qs = ReleaseVersion.objects.annotate(
+            item_total=Count('items', distinct=True),
+            item_changed=Count('items', filter=Q(items__is_changed=True), distinct=True),
+        )
+        return qs.order_by('-release_date', '-id')
+
+    def perform_create(self, serializer):
+        """★ 兜底撞唯一索引。
+
+        `UniqueValidator` 已挡掉绝大多数重复，但它与 INSERT 之间有窗口：
+        并发点两次「保存」仍可能两边都通过校验。异常必须在 atomic 块**外**
+        捕获 —— 在里面 catch 之后事务已被标记为 broken，后续查询会报
+        "current transaction is aborted"。
+        """
+        try:
+            with transaction.atomic():
+                serializer.save(creator=self.request.user)
+        except IntegrityError:
+            raise ValidationError({'version_no': '该版本号已存在，请勿重复登记'})
+
+    def destroy(self, request, *args, **kwargs):
+        """★ 覆写原因：DVAdmin 的 `destroy` 不走 `perform_destroy`（直接 instance.delete()）。
+        明细靠 FK CASCADE 一起删，这里没有额外守卫，但保留覆写是为了让返回体一致。"""
+        instance = self.get_object()
+        instance.delete()
+        return DetailResponse(data=[], msg='删除成功')
+
+    # ---- 按版本号取全量记录（给部署脚本/外部系统） -------------------------
+    @action(methods=['GET'], detail=False, permission_classes=[IsAuthenticated],
+            url_path='manifest')
+    def manifest(self, request, *args, **kwargs):
+        """`GET /api/release/version/manifest/?version_no=v2.3.0.0`
+
+        ★ 为什么用 query 参数而不是路径参数：DRF 的 `lookup_value_regex` 默认是
+          `[^/.]+`（**不匹配点号**），版本号 `v2.3.0.0` 走 `/version/v2.3.0.0/manifest/`
+          会 404。改 regex 能绕，但会让同一个 ViewSet 的 detail 路由口径分裂；
+          用 query 参数最省事且不破坏其他 CRUD。
+
+        ★ 权限刻意用 `IsAuthenticated` 而不是 `CustomPermission`：
+          这是给脚本调用的只读接口，要求它先具备某个"按钮权限"会让自动化很别扭。
+          台账本身不含密钥，登录即可读。
+        """
+        raw = (request.query_params.get('version_no') or '').strip()
+        version_no = vlogic.normalize_version_no(raw)
+        if not version_no:
+            return DetailResponse(data={'version_no': '', 'total': 0, 'changed': 0,
+                                        'unchanged': 0, 'items': []},
+                                  msg='未提供 version_no')
+        obj = ReleaseVersion.objects.filter(version_no=version_no).first()
+        if obj is None:
+            return DetailResponse(
+                data={'version_no': version_no, 'total': 0, 'changed': 0,
+                      'unchanged': 0, 'items': [], 'found': False},
+                msg='未找到该版本号')
+        items = list(obj.items.values(
+            'id', 'service_name', 'image', 'sql_version', 'config_version', 'is_changed', 'sort'))
+        payload = vlogic.build_manifest_payload({
+            'version_no': obj.version_no,
+            'release_date': obj.release_date,
+            'operator': obj.operator,
+            'status': obj.status,
+            'note': obj.note,
+        }, items)
+        payload['found'] = True
+        return DetailResponse(data=payload, msg='获取成功')
+
+    # ---- 服务名下拉候选（B 方案：历史 distinct，零维护） --------------------
+    @action(methods=['GET'], detail=False, permission_classes=[IsAuthenticated],
+            url_path='service_options')
+    def service_options(self, request, *args, **kwargs):
+        names = (ReleaseVersionItem.objects
+                 .exclude(service_name='')
+                 .values_list('service_name', flat=True)
+                 .distinct()
+                 .order_by('service_name')[:200])
+        return SuccessResponse(data=[{'label': n, 'value': n} for n in names])
+
+    # ---- 从其他版本复制明细 ------------------------------------------------
+    @action(methods=['POST'], detail=True, url_path='copy_items')
+    def copy_items(self, request, *args, **kwargs):
+        """`POST /api/release/version/{id}/copy_items/  {"from_version_id": 3}`
+
+        把源版本的全部明细复制到当前版本，**一律 `is_changed=False`**。
+        已存在的服务名跳过（不覆盖用户刚改过的行）。
+
+        返回 `{created, skipped, source}` —— 前端据此提示
+        "复制 8 条，跳过 2 条（已存在）"。
+        """
+        target = self.get_object()
+        raw_id = (request.data or {}).get('from_version_id')
+        try:
+            from_id = int(raw_id)
+        except (TypeError, ValueError):
+            raise ValidationError({'from_version_id': '请提供源版本 id'})
+        if from_id == target.id:
+            raise ValidationError({'from_version_id': '源版本不能是自己'})
+
+        source = ReleaseVersion.objects.filter(pk=from_id).first()
+        if source is None:
+            raise ValidationError({'from_version_id': '源版本不存在'})
+
+        existing = set(target.items.values_list('service_name', flat=True))
+        src_rows = list(source.items.values('service_name', 'image', 'sql_version', 'config_version'))
+        rows = vlogic.build_copy_rows(src_rows)
+
+        to_create, skipped = [], 0
+        base_sort = target.items.count()
+        for row in rows:
+            if not row['service_name'] or row['service_name'] in existing:
+                skipped += 1
+                continue
+            # ★ 序号按「已确认要建的行数」递增，不用 enumerate 的下标 ——
+            #   中间若有跳过，enumerate 会留下空号，看起来像丢了一行
+            to_create.append(ReleaseVersionItem(
+                version=target,
+                service_name=row['service_name'],
+                image=row['image'],
+                sql_version=row['sql_version'],
+                config_version=row['config_version'],
+                is_changed=False,
+                sort=base_sort + len(to_create) + 1,
+                creator=request.user,
+            ))
+        if to_create:
+            ReleaseVersionItem.objects.bulk_create(to_create)
+        return SuccessResponse(
+            data={'created': len(to_create), 'skipped': skipped, 'source': source.version_no},
+            msg='已从 %s 复制 %d 条，跳过 %d 条' % (source.version_no, len(to_create), skipped))
+
+
+# ===========================================================================
+# 明细
+# ===========================================================================
+class ReleaseVersionItemViewSet(CustomModelViewSet):
+    """版本明细。按 `?version_id=` 过滤，不分页（一个版本的服务数是几十的量级）。"""
+
+    queryset = ReleaseVersionItem.objects.all()
+    serializer_class = ReleaseVersionItemSerializer
+    search_fields = ['service_name', 'image', 'sql_version']
+    filter_fields = ['version', 'is_changed']
+    http_method_names = ['get', 'post', 'put', 'delete', 'head', 'options']
+    disable_dept_scope = True
+    pagination_class = None             # ★ 明细必须一次全给：前端要展示全量表
+
+    def get_queryset(self):
+        qs = ReleaseVersionItem.objects.all()
+        version_id = self.request.query_params.get('version_id')
+        if version_id:
+            try:
+                qs = qs.filter(version_id=int(version_id))
+            except (TypeError, ValueError):
+                qs = qs.none()
+        return qs.order_by('sort', 'id')
+
+    def perform_create(self, serializer):
+        version = serializer.validated_data.get('version')
+        sort = serializer.validated_data.get('sort')
+        # 新增行默认排在末尾（调用方显式给了 sort 就尊重它）
+        if sort is None:
+            sort = (version.items.count() + 1) if version is not None else 1
+        try:
+            with transaction.atomic():
+                serializer.save(creator=self.request.user, sort=sort)
+        except IntegrityError:
+            raise ValidationError(
+                {'service_name': '该版本下已存在同名服务，不能重复添加'})
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        instance.delete()
+        return DetailResponse(data=[], msg='删除成功')

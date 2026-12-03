@@ -1,0 +1,289 @@
+<template>
+	<el-dialog
+		v-model="visible"
+		:title="title"
+		width="1080px"
+		top="6vh"
+		destroy-on-close
+		@closed="onClosed"
+	>
+		<div class="rv-toolbar">
+			<el-button size="small" @click="openCopy">从其他版本复制</el-button>
+			<el-button size="small" type="primary" @click="openAdd">添加服务</el-button>
+			<div class="rv-stat">
+				共 <b>{{ items.length }}</b> 个服务，本版变更 <b>{{ changedCount }}</b> 个
+			</div>
+		</div>
+
+		<el-table v-loading="loading" :data="items" size="small" border max-height="460">
+			<el-table-column type="index" label="#" width="50" align="center" />
+			<el-table-column prop="service_name" label="服务名" width="130" />
+			<el-table-column prop="image" label="镜像" min-width="300" show-overflow-tooltip />
+			<el-table-column prop="sql_version" label="SQL 版本" width="130" />
+			<el-table-column prop="config_version" label="配置版本" width="120" />
+			<el-table-column label="本次变更" width="95" align="center">
+				<template #default="{ row }">
+					<el-tag :type="row.is_changed ? 'success' : 'info'" size="small">
+						{{ row.is_changed ? '是' : '否' }}
+					</el-tag>
+				</template>
+			</el-table-column>
+			<el-table-column label="操作" width="120" align="center">
+				<template #default="{ row }">
+					<el-button link type="primary" size="small" @click="openEdit(row)">编辑</el-button>
+					<el-button link type="danger" size="small" @click="remove(row)">删除</el-button>
+				</template>
+			</el-table-column>
+			<template #empty>
+				<div class="rv-empty">
+					还没有明细。点「从其他版本复制」把上一版整套带过来，再改本次要升的那几个服务。
+				</div>
+			</template>
+		</el-table>
+
+		<!-- 新增 / 编辑 -->
+		<el-dialog
+			v-model="editVisible"
+			:title="editForm.id ? '编辑服务' : '添加服务'"
+			width="560px"
+			append-to-body
+		>
+			<el-form :model="editForm" label-width="92px">
+				<el-form-item label="服务名" required>
+					<el-select
+						v-model="editForm.service_name"
+						filterable
+						allow-create
+						default-first-option
+						placeholder="选择或直接输入新的服务名"
+						style="width: 100%"
+					>
+						<el-option
+							v-for="opt in serviceOptions"
+							:key="opt.value"
+							:label="opt.label"
+							:value="opt.value"
+						/>
+					</el-select>
+					<div class="rv-hint">候选来自历史记录；第一次用的服务直接输入即可，之后会自动出现在下拉里。</div>
+				</el-form-item>
+				<el-form-item label="镜像" required>
+					<el-input v-model="editForm.image" placeholder="xxxx/release/auth:v2.3.0.0_2026120300" />
+				</el-form-item>
+				<el-form-item label="SQL 版本">
+					<el-input v-model="editForm.sql_version" placeholder="v2.3.0.0；未升级则填上一版的值" />
+				</el-form-item>
+				<el-form-item label="配置版本">
+					<el-input v-model="editForm.config_version" placeholder="可留空" />
+				</el-form-item>
+				<el-form-item label="本次变更">
+					<el-switch v-model="editForm.is_changed" />
+					<span class="rv-hint">关掉表示本版未升级，沿用上一版的镜像与 SQL</span>
+				</el-form-item>
+			</el-form>
+			<template #footer>
+				<el-button @click="editVisible = false">取消</el-button>
+				<el-button type="primary" :loading="saving" @click="save">保存</el-button>
+			</template>
+		</el-dialog>
+
+		<!-- 从其他版本复制 -->
+		<el-dialog v-model="copyVisible" title="从其他版本复制" width="520px" append-to-body>
+			<el-alert
+				type="info"
+				:closable="false"
+				show-icon
+				title="复制出来的行一律标记为「未变更」；你改哪几个，哪几个才算本次变更。"
+			/>
+			<el-select
+				v-model="copyFromId"
+				filterable
+				placeholder="选择源版本（通常是上一版）"
+				style="width: 100%; margin-top: 16px"
+			>
+				<el-option
+					v-for="v in versionOptions"
+					:key="v.id"
+					:label="`${v.version_no}（${v.operator || '未填发布人'}）`"
+					:value="v.id"
+				/>
+			</el-select>
+			<template #footer>
+				<el-button @click="copyVisible = false">取消</el-button>
+				<el-button type="primary" :loading="copying" :disabled="!copyFromId" @click="doCopy">
+					复制
+				</el-button>
+			</template>
+		</el-dialog>
+	</el-dialog>
+</template>
+
+<script setup lang="ts">
+import { ref, computed } from 'vue';
+import { ElMessage, ElMessageBox } from 'element-plus';
+import * as api from './api';
+
+const visible = ref(false);
+const loading = ref(false);
+const saving = ref(false);
+const copying = ref(false);
+const version = ref<any>(null);
+const items = ref<any[]>([]);
+const serviceOptions = ref<any[]>([]);
+const versionOptions = ref<any[]>([]);
+
+const editVisible = ref(false);
+const editForm = ref<any>({});
+const copyVisible = ref(false);
+const copyFromId = ref<number | null>(null);
+
+const emit = defineEmits(['changed']);
+
+const title = computed(() => `版本明细 · ${version.value?.version_no || ''}`);
+const changedCount = computed(() => items.value.filter((i) => i.is_changed).length);
+
+async function open(row: any) {
+	version.value = row;
+	items.value = [];
+	visible.value = true;
+	await Promise.all([loadItems(), loadServiceOptions()]);
+}
+
+async function loadItems() {
+	if (!version.value) return;
+	loading.value = true;
+	try {
+		items.value = await api.GetItems(version.value.id);
+	} finally {
+		loading.value = false;
+	}
+}
+
+async function loadServiceOptions() {
+	try {
+		serviceOptions.value = await api.GetServiceOptions();
+	} catch {
+		serviceOptions.value = [];
+	}
+}
+
+function openAdd() {
+	editForm.value = {
+		service_name: '',
+		image: '',
+		sql_version: '',
+		config_version: '',
+		is_changed: true,
+	};
+	editVisible.value = true;
+}
+
+function openEdit(row: any) {
+	editForm.value = { ...row };
+	editVisible.value = true;
+}
+
+async function save() {
+	const f = editForm.value;
+	if (!f.service_name) {
+		ElMessage.warning('请填写服务名');
+		return;
+	}
+	if (!f.image) {
+		ElMessage.warning('请填写镜像地址');
+		return;
+	}
+	saving.value = true;
+	try {
+		const payload = { ...f, version: version.value.id };
+		if (f.id) {
+			await api.UpdateItem(payload);
+		} else {
+			await api.AddItem(payload);
+		}
+		editVisible.value = false;
+		await loadItems();
+		emit('changed');
+		ElMessage.success('已保存');
+	} finally {
+		saving.value = false;
+	}
+}
+
+async function remove(row: any) {
+	try {
+		await ElMessageBox.confirm(`确定删除服务「${row.service_name}」？`, '删除确认', {
+			type: 'warning',
+		});
+	} catch {
+		return; // 用户取消
+	}
+	await api.DelItem(row.id);
+	await loadItems();
+	emit('changed');
+	ElMessage.success('已删除');
+}
+
+async function openCopy() {
+	copyFromId.value = null;
+	copyVisible.value = true;
+	try {
+		const rows = await api.GetVersionOptions();
+		versionOptions.value = rows.filter((v: any) => v.id !== version.value?.id);
+	} catch {
+		versionOptions.value = [];
+	}
+}
+
+async function doCopy() {
+	if (!copyFromId.value) return;
+	copying.value = true;
+	try {
+		const res: any = await api.CopyItems(version.value.id, copyFromId.value);
+		copyVisible.value = false;
+		await loadItems();
+		emit('changed');
+		ElMessage.success(res?.msg || '已复制');
+	} finally {
+		copying.value = false;
+	}
+}
+
+function onClosed() {
+	version.value = null;
+	items.value = [];
+	editVisible.value = false;
+	copyVisible.value = false;
+}
+
+defineExpose({ open });
+</script>
+
+<style scoped>
+.rv-toolbar {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-bottom: 12px;
+}
+.rv-stat {
+	margin-left: auto;
+	font-size: 13px;
+	color: var(--el-text-color-secondary);
+}
+.rv-stat b {
+	color: var(--el-color-primary);
+	font-weight: 500;
+}
+.rv-hint {
+	margin-top: 4px;
+	font-size: 12px;
+	color: var(--el-text-color-secondary);
+	line-height: 1.5;
+}
+.rv-empty {
+	padding: 28px 16px;
+	color: var(--el-text-color-secondary);
+	font-size: 13px;
+}
+</style>
