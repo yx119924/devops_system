@@ -24,7 +24,9 @@ export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOp
 			},
 			rowHandle: {
 				fixed: 'right',
-				width: 200,
+				// ★ 四个按钮（查看/编辑/删除/明细）默认一行放得下。
+				//   原来 200px 只能放两个，第二个掉到下一行，看着像"按钮乱了"。
+				width: 250,
 				buttons: {
 					items: {
 						type: 'primary',
@@ -60,7 +62,11 @@ export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOp
 						rules: [{ required: true, message: '请填写版本号' }],
 						component: { placeholder: '如 v2.3.0.0（全局唯一）' },
 					},
-					column: { minWidth: 140 },
+					// ★ 必须给固定 width，不能只给 minWidth：
+					//   表格里只要还有一列是"弹性"的，它就会吃掉全部剩余宽度，
+					//   于是版本号这种只有十来个字符的列被撑得很宽，右侧操作栏却被挤窄。
+					//   固定成与「发布时间」同宽（165），两列才对得上。
+					column: { width: 165 },
 				},
 				release_date: {
 					title: '发布时间',
@@ -69,7 +75,7 @@ export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOp
 						rules: [{ required: true, message: '请选择发布时间' }],
 						component: { placeholder: '选择发布时间' },
 					},
-					column: { minWidth: 165 },
+					column: { width: 165 },
 				},
 				operator: {
 					title: '发布人',
@@ -111,7 +117,8 @@ export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOp
 					title: '登记时间',
 					type: 'datetime',
 					form: { show: false },
-					column: { minWidth: 165 },
+					// 同样改成固定宽：留一个 minWidth 列，它就会把剩余空间全吃掉
+					column: { width: 165 },
 				},
 			},
 		},

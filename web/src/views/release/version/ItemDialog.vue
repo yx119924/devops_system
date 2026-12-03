@@ -8,8 +8,12 @@
 		@closed="onClosed"
 	>
 		<div class="rv-toolbar">
-			<el-button size="small" @click="openCopy">从其他版本复制</el-button>
-			<el-button size="small" type="primary" @click="openAdd">添加服务</el-button>
+			<el-button v-if="hasAuth('versionRecord:CopyItems')" size="small" @click="openCopy">
+				从其他版本复制
+			</el-button>
+			<el-button v-if="hasAuth('versionRecord:ItemCreate')" size="small" type="primary" @click="openAdd">
+				添加服务
+			</el-button>
 			<div class="rv-stat">
 				共 <b>{{ items.length }}</b> 个服务，本版变更 <b>{{ changedCount }}</b> 个
 			</div>
@@ -28,15 +32,19 @@
 					</el-tag>
 				</template>
 			</el-table-column>
-			<el-table-column label="操作" width="120" align="center">
+			<el-table-column v-if="canEdit || canDelete" label="操作" width="130" align="center">
 				<template #default="{ row }">
-					<el-button link type="primary" size="small" @click="openEdit(row)">编辑</el-button>
-					<el-button link type="danger" size="small" @click="remove(row)">删除</el-button>
+					<el-button v-if="canEdit" link type="primary" size="small" @click="openEdit(row)">编辑</el-button>
+					<el-button v-if="canDelete" link type="danger" size="small" @click="remove(row)">删除</el-button>
 				</template>
 			</el-table-column>
 			<template #empty>
 				<div class="rv-empty">
-					还没有明细。点「从其他版本复制」把上一版整套带过来，再改本次要升的那几个服务。
+					{{
+						hasAuth('versionRecord:CopyItems')
+							? '还没有明细。点「从其他版本复制」把上一版整套带过来，再改本次要升的那几个服务。'
+							: '该版本暂无明细记录。'
+					}}
 				</div>
 			</template>
 		</el-table>
@@ -121,7 +129,17 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
+import { BtnPermissionStore } from '/@/stores/btnPermission';
 import * as api from './api';
+
+// ★ 明细弹窗是**独立于列表页**的组件，权限必须自己再判一遍。
+//   列表页的 hasAuth 定义在 crud.tsx 里，作用不到这个弹窗 —— 2026-12-03
+//   就是这么漏的：开发账号在列表页看不到「编辑/删除」，但点开明细照样有，
+//   而且点了能改。**权限判断跟着组件走，不跟着页面走。**
+const btnStore = BtnPermissionStore();
+const hasAuth = (code: string) => (btnStore.data || []).includes(code);
+const canEdit = computed(() => hasAuth('versionRecord:ItemUpdate'));
+const canDelete = computed(() => hasAuth('versionRecord:ItemDelete'));
 
 const visible = ref(false);
 const loading = ref(false);
@@ -168,6 +186,10 @@ async function loadServiceOptions() {
 }
 
 function openAdd() {
+	if (!hasAuth('versionRecord:ItemCreate')) {
+		ElMessage.warning('没有操作权限');
+		return;
+	}
 	editForm.value = {
 		service_name: '',
 		image: '',
@@ -179,12 +201,22 @@ function openAdd() {
 }
 
 function openEdit(row: any) {
+	if (!hasAuth('versionRecord:ItemUpdate')) {
+		ElMessage.warning('没有操作权限');
+		return;
+	}
 	editForm.value = { ...row };
 	editVisible.value = true;
 }
 
 async function save() {
 	const f = editForm.value;
+	// ★ 双保险：按钮已按权限隐藏，这里再挡一次。
+	//   隐藏按钮只是 UI，不能当成权限；保存动作本身必须自己判。
+	if (!hasAuth(f.id ? 'versionRecord:ItemUpdate' : 'versionRecord:ItemCreate')) {
+		ElMessage.warning('没有操作权限');
+		return;
+	}
 	if (!f.service_name) {
 		ElMessage.warning('请填写服务名');
 		return;
@@ -211,6 +243,10 @@ async function save() {
 }
 
 async function remove(row: any) {
+	if (!hasAuth('versionRecord:ItemDelete')) {
+		ElMessage.warning('没有操作权限');
+		return;
+	}
 	try {
 		await ElMessageBox.confirm(`确定删除服务「${row.service_name}」？`, '删除确认', {
 			type: 'warning',
@@ -225,6 +261,10 @@ async function remove(row: any) {
 }
 
 async function openCopy() {
+	if (!hasAuth('versionRecord:CopyItems')) {
+		ElMessage.warning('没有操作权限');
+		return;
+	}
 	copyFromId.value = null;
 	copyVisible.value = true;
 	try {
@@ -236,6 +276,10 @@ async function openCopy() {
 }
 
 async function doCopy() {
+	if (!hasAuth('versionRecord:CopyItems')) {
+		ElMessage.warning('没有操作权限');
+		return;
+	}
 	if (!copyFromId.value) return;
 	copying.value = true;
 	try {
