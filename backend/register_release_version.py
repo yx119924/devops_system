@@ -6,7 +6,15 @@
   1. 找到「发布管理」目录（不存在就补建，避免依赖执行顺序）
   2. 在该目录下建子菜单「版本记录」（/releaseVersion）
   3. 把 `release/views/version.py` 上**需要受控**的 @action 登记成 MenuButton
-  4. 授权给角色
+  4. 授权给角色（2026-12-03 定的口径）：
+       · 菜单           → 全部角色可见（发布台账对内透明）
+       · 增删改查       → 管理员角色 + 运维（key=ops）
+       · 仅查询（GET）  → 其余所有角色，只读
+
+     ★ 为什么"只读"要给**所有**剩余角色，而不是只给 key=readonly：
+       菜单既然给了全员，按钮就至少要给 GET。否则普通角色点开菜单，
+       列表接口恒返回业务码 4000（HTTP 200 + code 4000，看起来像"没登录"），
+       用户看到的是报错页而不是空表格 —— 比"看不到菜单"更糟。
 
 ★ 为什么每个 CRUD action 都要登记（本项目最贵的教训之一）
 ----------------------------------------------------------
@@ -197,6 +205,10 @@ def main():
     if DRY_RUN:
         print()
         print("[dry-run] 授权步骤跳过（--dry-run 不写库）")
+        print("[dry-run] 正式执行时的授权口径：")
+        print("          菜单         → 全部角色可见")
+        print("          增删改查     → 管理员角色 + 运维（key=ops）")
+        print("          仅查询(GET)  → 其余所有角色，只读")
         print("=" * 70)
         return
 
@@ -218,13 +230,12 @@ def main():
                 admin_roles.append(r)
 
     ops_role = Role.objects.filter(key="ops").first()
-    readonly_role = Role.objects.filter(key="readonly").first()
     all_roles = list(Role.objects.all())
     if not all_roles:
         print("[警告] 库里一个角色都没有，菜单/按钮没授出去 → 需要到「角色管理」里手工勾选")
         return
 
-    # 菜单：给所有角色（台账本身就是共享的）
+    # ---- 菜单：所有角色可见（发布台账对内透明） ----
     m_cnt = 0
     for menu in menu_map.values():
         for r in all_roles:
@@ -233,32 +244,60 @@ def main():
     print("[ok] 菜单授权：%d 个角色 × %d 个菜单 → 新增 %d 条"
           % (len(all_roles), len(menu_map), m_cnt))
 
-    grant_roles = list(admin_roles)
+    # ---- 写权限：只有 管理员 + 运维 ----
+    write_roles = list(admin_roles)
     if ops_role and ops_role.id not in seen:
-        grant_roles.append(ops_role)
-    if not grant_roles:
-        print("[警告] 没识别到管理员/ops 角色 → 兜底把所有按钮授给全部角色（请自行复核）")
-        grant_roles = all_roles
+        write_roles.append(ops_role)
+    if not write_roles:
+        print("[警告] 没识别到管理员/运维角色 → 兜底把写权限授给全部角色（请自行复核）")
+        write_roles = list(all_roles)
 
+    write_ids = {r.id for r in write_roles}
     cnt_full = 0
-    for r in grant_roles:
+    for r in write_roles:
         for b in btn_by_code.values():
             _, c = RoleMenuButtonPermission.objects.update_or_create(
                 role=r, menu_button=b, defaults={"data_range": 3})
             cnt_full += 1 if c else 0
-    print("[ok] 完整按钮授权：%s → 新增 %d 条" % (", ".join(r.name for r in grant_roles), cnt_full))
+    print("[ok] 读写权限（增删改查）：%s → 新增 %d 条"
+          % ("、".join(r.name for r in write_roles), cnt_full))
+
+    # ---- 只读权限：其余**所有**角色，仅 GET ----
+    # ★ 口径必须与上面的菜单授权一致：菜单给了全员，按钮就至少要给 GET。
+    #   否则普通角色点开菜单 ⇒ 列表接口恒返回业务码 4000（HTTP 200 + code 4000，
+    #   看起来像"没登录"）⇒ 用户看到的是一个报错页，而不是空表格。
+    #   这条是 2026-12-03 发现并修的：原脚本只给 key=readonly 的角色授只读，
+    #   其余角色"有菜单、无按钮" —— 等于把每个普通用户都引到一个 4000 页面。
+    read_roles = [r for r in all_roles if r.id not in write_ids]
+
+    # ★★ 降权必须"显式删"，不能只靠"不新增"：
+    #    `update_or_create` 只会补上缺的授权，**永远不会收回已有的**。
+    #    若该角色此前被授过写权限（旧版脚本跑过、或页面上手工勾过），
+    #    旧的 PUT/DELETE 会一直留在库里 ⇒ 页面按钮虽不显示，
+    #    但手工构造请求照样能改 —— "只读"变成纸面承诺。
+    revoked = 0
+    for r in read_roles:
+        stale = (RoleMenuButtonPermission.objects
+                 .filter(role=r, menu_button__in=list(btn_by_code.values()))
+                 .exclude(menu_button__method=GET))
+        revoked += stale.count()
+        stale.delete()
+    if revoked:
+        print("[ok] 收回越权：删除只读角色身上 %d 条非 GET 授权" % revoked)
 
     cnt_ro = 0
-    if readonly_role:
+    for r in read_roles:
         for b in btn_by_code.values():
             if b.method != GET:
-                continue
+                continue                       # 只给查询/查看，不给增删改
             _, c = RoleMenuButtonPermission.objects.update_or_create(
-                role=readonly_role, menu_button=b, defaults={"data_range": 3})
+                role=r, menu_button=b, defaults={"data_range": 3})
             cnt_ro += 1 if c else 0
-        print("[ok] 只读角色（%s）：仅 GET 类按钮 → 新增 %d 条" % (readonly_role.name, cnt_ro))
+    if read_roles:
+        print("[ok] 只读权限（仅 GET）：%s → 新增 %d 条"
+              % ("、".join(r.name for r in read_roles), cnt_ro))
     else:
-        print("[提示] 没有 key=readonly 的角色，跳过只读授权")
+        print("[提示] 没有「仅只读」的角色，全员已具备写权限")
 
     # ---- 5. 回显 ----
     print()
