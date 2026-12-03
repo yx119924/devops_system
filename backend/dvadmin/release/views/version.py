@@ -21,6 +21,7 @@
 """
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Q
+from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
@@ -38,6 +39,32 @@ from dvadmin.utils.viewset import CustomModelViewSet
 # ===========================================================================
 # 序列化器
 # ===========================================================================
+class LocalDateTimeField(serializers.DateTimeField):
+    """把「带时区的入参」统一转成 `settings.TIME_ZONE` 的本地时间再存。
+
+    ★ 为什么需要它（2026-12-03 实测踩到）
+      前端 Element 的日期选择器默认 v-model 是 **Date 对象**，提交时经
+      `JSON.stringify` 变成 `2026-11-26T10:00:00.000Z`（UTC）。
+      而本项目 `USE_TZ = False`，DRF 的 `DateTimeField` 在
+      `default_timezone() is None` 时会走：
+          `timezone.make_naive(value, datetime.timezone.utc)`
+      也就是**直接按 UTC 取 naive**，不做本地时区换算 ⇒
+      用户选 18:00，库里存成 10:00，列表显示 10:00。
+
+      这里显式用 `settings.TIME_ZONE`（Asia/Shanghai）做换算：
+      UTC 10:00 → 本地 18:00 的 naive datetime。
+
+    ★ 前端已经发本地字符串（`2026-11-26 18:00:00`）时不走这段，
+      原样返回 —— 所以前端加 `valueFormat` 和后端这层兜底可以共存。
+    """
+
+    def to_internal_value(self, value):
+        dt = super().to_internal_value(value)
+        if dt is not None and timezone.is_aware(dt):
+            dt = timezone.make_naive(dt, timezone.get_current_timezone())
+        return dt
+
+
 class ReleaseVersionSerializer(CustomModelSerializer):
     """版本主表。`item_total` / `item_changed` 来自 `get_queryset` 的 annotate。
 
@@ -47,6 +74,9 @@ class ReleaseVersionSerializer(CustomModelSerializer):
     """
 
     version_no = serializers.CharField(max_length=64)
+    # ★ 用自定义字段兜时区：前端若发 UTC（Date 对象被 JSON 序列化的结果），
+    #   DRF 在 USE_TZ=False 下会直接按 UTC 取 naive，少 8 小时。
+    release_date = LocalDateTimeField()
     item_total = serializers.SerializerMethodField()
     item_changed = serializers.SerializerMethodField()
 

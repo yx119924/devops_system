@@ -75,7 +75,14 @@ export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOp
 					type: 'datetime',
 					form: {
 						rules: [{ required: true, message: '请选择发布时间' }],
-						component: { placeholder: '选择发布时间' },
+						component: {
+							// ★ 必须给 valueFormat。不给的话 v-model 是 Date 对象，
+							//   提交时 JSON.stringify 变成 "2026-11-26T10:00:00.000Z"（UTC），
+							//   后端 USE_TZ=False 会按 UTC 取 naive ⇒ 用户选 18:00 存成 10:00。
+							//   给了之后 v-model 直接是本地字符串 "2026-11-26 18:00:00"。
+							valueFormat: 'YYYY-MM-DD HH:mm:ss',
+							placeholder: '选择发布时间',
+						},
 					},
 					column: { width: 165 },
 				},
