@@ -314,14 +314,31 @@ VERSION_STATUS_CHOICES = (
 
 
 class ReleaseVersion(CoreModel):
-    """一个发布版本（一批服务的制品快照）。"""
+    """一个发布版本（一批服务的制品快照）。
 
-    version_no = models.CharField(max_length=64, unique=True, verbose_name="版本号",
-                                  help_text="如 v2.3.0.0，全局唯一")
+    ★ 唯一性是 **(version_no, environment, lab)** 三元组，不是 version_no 单列：
+      同一个版本号会同时发到多个环境（校内/校外）与多个实验室（云总控/中心/边缘/A客户），
+      单列唯一会让"第二条环境记录"直接登记不进去。
+      ⇒ 一个版本号 + 一个环境 + 一个实验室 = 一条记录。
+      ★ 三个字段都允许为空（老数据没有环境和实验室），空值也算一个"取值"，
+        所以「同版本号 + 空环境 + 空实验室」仍然只能有一条。
+    """
+
+    version_no = models.CharField(max_length=64, verbose_name="版本号",
+                                  help_text="如 v2.3.0.0；与「环境」组合唯一")
     release_date = models.DateTimeField(verbose_name="发布时间", default=timezone.now,
                                         help_text="实际或计划发布时间")
     operator = models.CharField(max_length=64, verbose_name="发布人", default="", blank=True,
                                 help_text="发布负责人")
+    # ★ 环境 / 实验室：**纯手工登记**，不做字典表、不做外键。
+    #   原因：这两组的取值是"现场长出来的"（校内/校外、A 客户/B 客户，
+    #   以后还会加），做成字典表就意味着每加一个客户要先去找人维护一次基础数据。
+    #   下拉候选改为从**已登记的历史值**里取 distinct（见 views 的 label_options），
+    #   零维护，且新值随时可以手打进来。
+    environment = models.CharField(max_length=64, verbose_name="环境", blank=True, default="",
+                                   help_text="如 校内 / 校外 / A 客户")
+    lab = models.CharField(max_length=64, verbose_name="实验室", blank=True, default="",
+                           help_text="如 校内实验室A / 校外实验室B")
     status = models.CharField(max_length=20, choices=VERSION_STATUS_CHOICES, default="released",
                               verbose_name="状态", help_text="已发布 / 已回滚")
     note = models.TextField(verbose_name="备注", null=True, blank=True,
@@ -332,6 +349,8 @@ class ReleaseVersion(CoreModel):
         verbose_name = "版本记录"
         verbose_name_plural = verbose_name
         ordering = ["-release_date", "-id"]
+        # ★ 同版本号可在不同环境 / 不同实验室各登记一条；三者都相同才不可重复
+        unique_together = (("version_no", "environment", "lab"),)
 
     def __str__(self):
         return self.version_no

@@ -72,6 +72,16 @@ export async function GetServiceOptions(): Promise<any[]> {
 	return res?.data || [];
 }
 
+/**
+ * 环境 / 实验室的下拉候选：同样来自已登记的历史值。
+ * 返回 `{ environments: [{label,value}], labs: [...] }`。
+ */
+export async function GetLabelOptions(): Promise<{ environments: any[]; labs: any[] }> {
+	const res: any = await request({ url: apiPrefix + 'label_options/', method: 'get' });
+	const d = res?.data || {};
+	return { environments: d.environments || [], labs: d.labs || [] };
+}
+
 /** 版本下拉（复制来源用）。取一页足够，台账一年也就几十条 */
 export async function GetVersionOptions(): Promise<any[]> {
 	const res: any = await request({ url: apiPrefix, method: 'get', params: { page: 1, limit: 500 } });

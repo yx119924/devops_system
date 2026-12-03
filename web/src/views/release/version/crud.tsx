@@ -26,12 +26,14 @@ export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOp
 				fixed: 'right',
 				// ★ 四个按钮（查看/编辑/删除/明细）默认一行放得下。
 				//   原来 200px 只能放两个，第二个掉到下一行，看着像"按钮乱了"。
-				width: 250,
+				width: 300,
 				buttons: {
 					items: {
 						type: 'primary',
 						text: '明细',
-						size: 'small',
+						// ★ 不要单独写 size：edit/remove 走的是 rowHandle 的默认按钮配置，
+						//   这里显式给 `size: 'small'` 反而让「明细」和它们不一样大。
+						//   要改尺寸就统一在 rowHandle 上改，别在单个按钮上开小灶。
 						show: compute(() => hasAuth('versionRecord:ItemSearch')),
 						click: (ctx: any) => context?.openItems?.(ctx.row),
 					},
@@ -83,6 +85,61 @@ export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOp
 					search: { show: true, component: { placeholder: '请输入发布人' } },
 					form: { component: { placeholder: '发布负责人' } },
 					column: { width: 110 },
+				},
+				// ★ 环境 / 实验室：候选来自**已登记的历史值**（后端 label_options），
+				//   不是字典表。`allowCreate` 让第一次出现的新值可以直接手打进来，
+				//   打完下次就会出现在下拉里。
+				//   ★ dict 的 getData 只在 dict 创建时拉一次；新增一个环境值后，
+				//     要刷新页面才会出现在候选里（不影响已经存进去的值）。
+				environment: {
+					title: '环境',
+					type: 'dict-select',
+					search: { show: true },
+					dict: dict({
+						getData: async () => {
+							try {
+								const d = await api.GetLabelOptions();
+								return d.environments || [];
+							} catch {
+								return [];
+							}
+						},
+					}),
+					form: {
+						component: {
+							allowCreate: true,
+							filterable: true,
+							defaultFirstOption: true,
+							clearable: true,
+							placeholder: '选择或输入，如 校内',
+						},
+					},
+					column: { width: 110 },
+				},
+				lab: {
+					title: '实验室',
+					type: 'dict-select',
+					search: { show: true },
+					dict: dict({
+						getData: async () => {
+							try {
+								const d = await api.GetLabelOptions();
+								return d.labs || [];
+							} catch {
+								return [];
+							}
+						},
+					}),
+					form: {
+						component: {
+							allowCreate: true,
+							filterable: true,
+							defaultFirstOption: true,
+							clearable: true,
+							placeholder: '选择或输入，如 校内实验室A',
+						},
+					},
+					column: { width: 130 },
 				},
 				item_total: {
 					title: '服务数',

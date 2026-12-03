@@ -25,7 +25,6 @@ from rest_framework import serializers
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
-from rest_framework.validators import UniqueValidator
 
 from dvadmin.release.models import (
     VERSION_STATUS_CHOICES, ReleaseVersion, ReleaseVersionItem,
@@ -40,13 +39,14 @@ from dvadmin.utils.viewset import CustomModelViewSet
 # 序列化器
 # ===========================================================================
 class ReleaseVersionSerializer(CustomModelSerializer):
-    """版本主表。`item_total` / `item_changed` 来自 `get_queryset` 的 annotate。"""
+    """版本主表。`item_total` / `item_changed` 来自 `get_queryset` 的 annotate。
 
-    version_no = serializers.CharField(
-        max_length=64,
-        validators=[UniqueValidator(queryset=ReleaseVersion.objects.all(),
-                                    message='该版本号已存在，请勿重复登记')],
-    )
+    ★ 唯一性校验**不能用 `UniqueValidator`**：它是单字段校验，会把
+      "同版本号、不同环境"误判成重复。唯一性在这里手工按
+      `(version_no, environment)` 组合判断。
+    """
+
+    version_no = serializers.CharField(max_length=64)
     item_total = serializers.SerializerMethodField()
     item_changed = serializers.SerializerMethodField()
 
@@ -69,14 +69,20 @@ class ReleaseVersionSerializer(CustomModelSerializer):
     def to_internal_value(self, data):
         """★ 归一化必须在 `super()` **之前**做。
 
-        `UniqueValidator` 挂在字段上，是在字段级校验阶段跑的。如果只在
-        `validate_version_no` 里 trim，查重用的还是「带空格的原文」——
-        查不到 → 放行 → 插入时撞 DB 唯一索引 → IntegrityError → 500。
-        版本号是粘贴进来的，带首尾空格几乎是必然，这条路径一定会被走到。
+        查重是按 `(version_no, environment)` 组合做的，两边都必须先清洗：
+        版本号带首尾空格、环境写成「 校内」，都会让查重查不到，
+        然后在 INSERT 时撞联合唯一索引。
+
+        ★ 同时这也解释了为什么不能只 trim version_no —— 环境的空格
+          会让"校内"和"校内 "变成两个不同的 key，联合唯一形同虚设。
         """
-        if isinstance(data, dict) and 'version_no' in data:
+        if isinstance(data, dict):
             data = data.copy()
-            data['version_no'] = vlogic.normalize_version_no(data.get('version_no'))
+            if 'version_no' in data:
+                data['version_no'] = vlogic.normalize_version_no(data.get('version_no'))
+            for f in ('environment', 'lab', 'operator'):
+                if f in data:
+                    data[f] = vlogic.clean_text(data.get(f), 64)
         return super().to_internal_value(data)
 
     def validate_version_no(self, value):
@@ -84,6 +90,30 @@ class ReleaseVersionSerializer(CustomModelSerializer):
         if not normalized:
             raise ValidationError('版本号不能为空')
         return normalized
+
+    def validate(self, attrs):
+        """(version_no, environment, lab) 三元组唯一。
+
+        ★ 三个字段都可能为空（老数据、或是暂时没填实验室），
+          空值同样参与比较 —— 所以"同版本号 + 空环境 + 空实验室"仍只能有一条。
+        """
+        def _pick(field):
+            if field in attrs:
+                return attrs.get(field) or ''
+            return getattr(self.instance, field, '') or ''
+
+        version_no = _pick('version_no')
+        if version_no:
+            environment, lab = _pick('environment'), _pick('lab')
+            qs = ReleaseVersion.objects.filter(
+                version_no=version_no, environment=environment, lab=lab)
+            if self.instance is not None:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise ValidationError({
+                    'version_no': '「%s / %s」下已存在版本号「%s」'
+                                  % (environment or '未填环境', lab or '未填实验室', version_no)})
+        return attrs
 
 
 class ReleaseVersionItemSerializer(CustomModelSerializer):
@@ -129,8 +159,8 @@ class ReleaseVersionViewSet(CustomModelViewSet):
 
     queryset = ReleaseVersion.objects.all()
     serializer_class = ReleaseVersionSerializer
-    search_fields = ['version_no', 'operator', 'note']
-    filter_fields = ['status', 'operator']
+    search_fields = ['version_no', 'operator', 'environment', 'lab', 'note']
+    filter_fields = ['status', 'operator', 'environment', 'lab']
     http_method_names = ['get', 'post', 'put', 'delete', 'head', 'options']
     disable_dept_scope = True
 
@@ -153,7 +183,7 @@ class ReleaseVersionViewSet(CustomModelViewSet):
             with transaction.atomic():
                 serializer.save(creator=self.request.user)
         except IntegrityError:
-            raise ValidationError({'version_no': '该版本号已存在，请勿重复登记'})
+            raise ValidationError({'version_no': '该环境与实验室下已存在同名版本号，请勿重复登记'})
 
     def destroy(self, request, *args, **kwargs):
         """★ 覆写原因：DVAdmin 的 `destroy` 不走 `perform_destroy`（直接 instance.delete()）。
@@ -211,6 +241,31 @@ class ReleaseVersionViewSet(CustomModelViewSet):
                  .distinct()
                  .order_by('service_name')[:200])
         return SuccessResponse(data=[{'label': n, 'value': n} for n in names])
+
+    # ---- 环境 / 实验室的下拉候选（同样从历史值取，零维护） ------------------
+    @action(methods=['GET'], detail=False, permission_classes=[IsAuthenticated],
+            url_path='label_options')
+    def label_options(self, request, *args, **kwargs):
+        """`GET /api/release/version/label_options/`
+
+        返回 ``{environments: [{label,value}], labs: [...]}``。
+
+        ★ 为什么不用字典表：这两组取值是现场长出来的（校内/校外、A 客户/B 客户，
+          以后还会加），做成字典表就等于"每加一个客户先去维护一次基础数据"。
+          取历史 distinct 零维护，新值随时能手打进来（前端 allowCreate）。
+
+        ★ 去重放在 Python 侧而不是 `.distinct().order_by()`：
+          MySQL 的 NULL 排序 + DISTINCT 组合有坑（NULL 会被当成一组），
+          而这些表的数据量是几十条量级，Python 处理更可控。
+        """
+        envs = {(x or '').strip() for x in ReleaseVersion.objects.values_list('environment', flat=True)}
+        labs = {(x or '').strip() for x in ReleaseVersion.objects.values_list('lab', flat=True)}
+        envs.discard('')
+        labs.discard('')
+        return SuccessResponse(data={
+            'environments': [{'label': x, 'value': x} for x in sorted(envs)[:200]],
+            'labs': [{'label': x, 'value': x} for x in sorted(labs)[:200]],
+        })
 
     # ---- 从其他版本复制明细 ------------------------------------------------
     @action(methods=['POST'], detail=True, url_path='copy_items')

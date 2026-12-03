@@ -6,10 +6,15 @@
 </template>
 
 <script lang="ts">
-import { onMounted, getCurrentInstance, defineComponent, ref } from 'vue';
+import { onMounted, getCurrentInstance, defineComponent, ref, nextTick } from 'vue';
 import { useFs } from '@fast-crud/fast-crud';
 import { createCrudOptions } from './crud';
 import ItemDialog from './ItemDialog.vue';
+
+// ★ 进页面时的默认筛选：只看「校内 / 云总控」这一组。
+//   不设的话，列表会把校内、校外、A 客户、B 客户的记录混在一起，几十条就分不清了。
+//   想看别的环境，改筛选条件（或点重置看全部）即可。
+const DEFAULT_FILTER = { environment: '校内', lab: '云总控' };
 
 export default defineComponent({
 	name: 'releaseVersion',
@@ -31,7 +36,15 @@ export default defineComponent({
 		// 明细改动后刷新列表（服务数 / 变更数会变）
 		const onItemsChanged = () => crudExpose.doRefresh();
 
-		onMounted(() => {
+		onMounted(async () => {
+			// ★ 必须等一帧：crud 的搜索表单在首次渲染后才存在，
+			//   在 onMounted 里立刻 setSearchFormData 会拿不到表单实例。
+			await nextTick();
+			try {
+				crudExpose.setSearchFormData({ form: DEFAULT_FILTER });
+			} catch (e) {
+				// 设不上也不影响使用，只是默认显示全部 —— 不要因为这里失败白屏
+			}
 			crudExpose.doRefresh();
 		});
 
