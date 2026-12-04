@@ -85,6 +85,19 @@ export const createCrudOptions = function ({ crudExpose }: CreateCrudOptionsProp
           column: { minWidth: 130, formatter: ({ row }: any) => row.server_name },
           form: { component: { placeholder: '留空为通用凭据', clearable: true, filterable: true } },
         },
+        visible_scope: {
+          title: '可见范围',
+          type: 'dict-select',
+          dict: dict({
+            data: [
+              { value: 'all', label: '全员可用', color: 'info' },
+              { value: 'ops', label: '运维/管理员', color: 'warning' },
+              { value: 'admin', label: '仅管理员', color: 'danger' },
+            ],
+          }),
+          column: { width: 120, align: 'center' },
+          form: { value: 'all' },
+        },
         has_password: {
           title: '密码',
           type: 'text',

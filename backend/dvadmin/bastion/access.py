@@ -13,8 +13,8 @@
 ``cmdb/views/server.py``               列表/详情 ``get_queryset``、命令下发下拉 ``dispatch_options``
 ``cmdb/views/server_grant.py``         授权配置本身（仅资产运营者可写）
 ``bastion/views/dispatch.py``          命令下发：创建时**逐目标**校验 write 级别
-``bastion/views/terminal.py``          Web SSH：签发一次性 ticket 前校验 write 级别
-``bastion/consumers.py``               WebSocket 建连 / 会话中定时复检
+``bastion/consumers.py``               Web SSH：WebSocket 建连时校验（URL 直接带 credential_id，
+                                       没有独立的 ticket 签发接口）/ 会话中定时复检
 ``application/dashboard.py``           首页服务器统计按"可见集合"计算
 =====================================  ==========================================================
 
@@ -48,6 +48,8 @@ import os
 from pathlib import Path
 
 from rest_framework.exceptions import PermissionDenied
+
+from dvadmin.bastion.credential_scope import scope_allows
 
 # 动作 → 所需最低授权级别
 ACTION_MIN_LEVEL = {
@@ -207,31 +209,52 @@ def restrict_servers(queryset, user):
 
 
 def visible_credential_queryset(user, queryset=None):
-    """用户**可用**的凭据集合（命令下发 / Web SSH / AI 问答的凭据下拉共用）。
+    """用户**可用**的凭据集合（凭据列表 / 命令下发 / Web SSH / AI 问答 / 日志采集 /
+    发布流水线 —— 六个入口共用）。
 
-    ★ 本函数是从 ``bastion/views/credential.py::CredentialViewSet._visible_queryset``
-      原样抽出来的 —— AI 问答也要一份"我能选哪些凭据"，如果各写一遍，
-      迟早会出现"某个入口能选到越权凭据"的口子。
+    ★ 本函数是凭据可见性的**唯一闸门**。``/all`` 下拉刻意绕过了框架的
+      ``DataLevelPermissionsFilter``（见 ``credential.py::all_list`` 的注释），
+      所以改口径只能改这里，改别处一律无效。
 
-    口径：
-      · 超管 / 资产运营者 → 全部凭据
-      · 其余用户 → 绑定到其**可见服务器**的凭据 + 未绑定服务器的**通用凭据**
+    两道裁剪是**且**的关系：
 
-    为什么通用凭据也要放出来：``require_access`` 只禁止"凭据绑定的服务器 != 目标服务器"
-    的串用，并未禁止通用凭据。若把它藏起来，被授权用户会"看得到服务器却选不到凭据"，
-    功能直接不可用。而凭据接口只返回元信息（名称/用户名/是否已配置），不含任何密钥明文。
+    1. **档位**（``visible_scope``，判定见 ``bastion/credential_scope.py``）
+       · 超管 → all + ops + admin
+       · 资产运营者（运维 / 管理员）→ all + ops
+       · 其余用户 → 只有 all
+    2. **服务器维度**（沿用旧口径）
+       · 超管 / 资产运营者 → 不裁剪
+       · 其余用户 → 绑定到其**可见服务器**的凭据 + 未绑定服务器的**通用凭据**
+
+    ★ 为什么第 1 道非加不可：第 2 道对"通用凭据"（``server`` 为空）是**无条件放行**的
+      —— 当年怕被授权用户"看得到服务器却选不到凭据"，把通用凭据释放给所有人。
+      这个取舍在"通用凭据 = 人人都能用的公共账号"时成立；一旦里面混进
+      ``manager``(root) / 日志采集-root(私钥)，就等于对全体登录用户白送 root。
+      档位就是给这类凭据补的闸，且**不破坏**原来的可用性（业务账号仍设 all）。
+
+    ★ 只返回元信息（名称/用户名/是否已配置），``password`` / ``private_key`` 都是
+      ``write_only``，永远不会从这里出去。
     """
     from django.db.models import Q
 
+    from dvadmin.bastion.credential_scope import allowed_scopes
     from dvadmin.bastion.models import Credential
 
     qs = Credential.objects.all() if queryset is None else queryset
-    if is_asset_admin(user):
+    if not user or not getattr(user, 'is_authenticated', False):
+        return qs.none()
+
+    # 超管：三档全看，且不限服务器
+    if getattr(user, 'is_superuser', False):
         return qs
+
+    is_ops = is_asset_admin(user)
+    qs = qs.filter(visible_scope__in=allowed_scopes(False, is_ops))
+
     ids = visible_server_ids(user)
-    if ids is None:
+    if ids is None:                      # 资产运营者：全部服务器
         return qs
-    if not ids:
+    if not ids:                          # 零授权：只剩通用凭据（仍受档位限制）
         return qs.filter(server__isnull=True)
     return qs.filter(Q(server_id__in=ids) | Q(server__isnull=True)).distinct()
 
@@ -312,6 +335,15 @@ def require_access(user, server, credential, action):
                                        % (server.hostname or server.ip))
             raise PermissionDenied('无权操作服务器「%s」：未授予资产授权，请联系运维申请'
                                    % (server.hostname or server.ip))
+
+    # 凭据级可见范围：列表过滤只挡住"看得见"，挡不住直接调 API 传 credential_id。
+    # `levels is None` 就是"超管 / 资产运营者"，与档位口径同源 ——
+    # 直接复用而不是再算一次 is_asset_admin，因为批量下发时本函数会被**逐目标**调用
+    # （见 executor.py），多一次按钮权限查询就多乘一次目标数。
+    if not scope_allows(getattr(credential, 'visible_scope', None),
+                        getattr(user, 'is_superuser', False), levels is None):
+        raise PermissionDenied('无权使用凭据「%s」：该凭据仅对更高权限角色开放'
+                               % (credential.name or credential.pk))
 
     # 跨表一致性：凭据绑定到别的服务器时不允许串用
     if credential.server_id and credential.server_id != server.pk:

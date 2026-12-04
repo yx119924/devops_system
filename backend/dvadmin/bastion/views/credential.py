@@ -63,18 +63,24 @@ class CredentialSerializer(CustomModelSerializer):
 class CredentialViewSet(CustomModelViewSet):
     """凭据管理
 
-    可见范围：
-    - 超级管理员 / 资产运营者（运维、管理员）：全部凭据
-    - 其余用户：**绑定到其被授权服务器**的凭据 + 未绑定服务器的**通用凭据**。
+    可见范围 = 两道**且**的裁剪（判定在 ``bastion/access.py::visible_credential_queryset``）：
 
-    为什么通用凭据也要放出来：命令下发与 Web SSH 都要求先选凭据，而
-    ``require_access`` 只禁止"凭据绑定的服务器 != 目标服务器"的串用，
-    并未禁止通用凭据。若把通用凭据藏起来，被授权用户会"看得到服务器却选不到凭据"，
-    功能直接不可用。而凭据列表接口只返回元信息（名称/用户名/是否已配置密码），
-    不返回任何密钥明文（``password`` / ``private_key`` 都是 ``write_only``）。
+    1. **档位** ``visible_scope``（三档，见 ``bastion/credential_scope.py``）
+       - 超管：``all`` + ``ops`` + ``admin``
+       - 资产运营者（运维、管理员）：``all`` + ``ops``
+       - 其余用户：只有 ``all``
+    2. **服务器维度**
+       - 超管 / 资产运营者：不裁剪
+       - 其余用户：**绑定到其被授权服务器**的凭据 + 未绑定服务器的**通用凭据**
 
-    ★ 该口径已抽到 ``bastion/access.py::visible_credential_queryset`` ——
-      「AI 问答」的凭据下拉也要同一份名单，两处各写一遍迟早会出现越权口子。
+    ★ 第 2 道对通用凭据是**无条件放行**的 —— 当年为了让被授权用户"不至于看得到服务器
+      却选不到凭据"。这个豁免配上 root 账号就等于对全体登录用户白送 root，第 1 道就是补它。
+      业务账号设 ``all`` 即不损失可用性；全域 root 设 ``admin``。
+
+    ★ 接口只返回元信息（名称/用户名/是否已配置密码），``password`` / ``private_key``
+      都是 ``write_only``，不会从这里出去。
+
+    ★ ``/all`` 下拉与「AI 问答」的凭据下拉共用同一份名单 —— 两处各写一遍迟早出现越权口子。
     """
     queryset = Credential.objects.all()
     serializer_class = CredentialSerializer

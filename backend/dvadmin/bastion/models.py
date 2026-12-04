@@ -7,6 +7,7 @@ from django.db import models
 from dvadmin.cmdb.models import Server
 from dvadmin.utils.models import CoreModel
 
+from .credential_scope import DEFAULT_SCOPE, SCOPE_CHOICES
 from .crypto import decrypt, encrypt
 
 AUTH_TYPE_CHOICES = (
@@ -67,6 +68,12 @@ class Credential(CoreModel):
     private_key = models.TextField(verbose_name="私钥(密文)", null=True, blank=True, help_text="私钥密文")
     server = models.ForeignKey(to=Server, on_delete=models.SET_NULL, null=True, blank=True, db_constraint=False,
                                verbose_name="关联服务器", help_text="关联到具体服务器，留空为通用凭据")
+    # 可见范围（三档，判定见 credential_scope.py）。
+    # ★ 这一列解决的是"凭据列表/下拉对谁可见"，与 ServerGrant 的"能操作哪台服务器"是**且**的关系：
+    #   看得见凭据 ≠ 能登那台机器，两层都得过。
+    visible_scope = models.CharField(max_length=16, choices=SCOPE_CHOICES, default=DEFAULT_SCOPE,
+                                     db_index=True, verbose_name="可见范围",
+                                     help_text="谁能在凭据列表与选择下拉里看到它：全员 / 运维+管理员 / 仅管理员")
 
     class Meta:
         db_table = "bastion_credential"
