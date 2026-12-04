@@ -17,7 +17,7 @@ from asgiref.sync import sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
 
 from application import settings
-from dvadmin.bastion.access import require_access
+from dvadmin.bastion.access import require_access, visible_credential_queryset
 from dvadmin.bastion.models import CommandLog, Credential, SessionRecord, is_dangerous_command
 from dvadmin.cmdb.models import Server
 from dvadmin.system.models import Users
@@ -77,15 +77,18 @@ class SshConsumer(AsyncWebsocketConsumer):
             except Credential.DoesNotExist:
                 raise Exception('凭据不存在')
         if credential is None:
-            # 前端未指定凭据时**自动**选一条该服务器的凭据。
-            # 开发/测试这类角色不该被授予“看全公司凭据”的能力，
-            # 改由服务端按“服务器已绑定的凭据”自动挑一条；
-            # 用户侧只需“有权访问这台机器”，密钥全程不出后端。
-            credential = (
-                Credential.objects.filter(server_id=server.id).order_by('id').first()
-                or Credential.objects.filter(server__isnull=True).order_by('id').first()
-            )
+            # 前端未指定凭据时**自动**挑一条 —— 但只能从"这个人看得见"的集合里挑。
+            # ★ 曾经直接 Credential.objects 按 id 排序取第一条，完全不看档位：
+            #   第一条若是 admin 档的 manager，用户什么都没选却被 require_access 拒掉，
+            #   报错"无权使用凭据「manager」"—— 人根本不知道自己什么时候选了它；
+            #   更糟的是若这台机器只有高档位凭据，普通用户永远连不上且看不出原因。
+            from django.db.models import Q
+
+            cand = Credential.objects.filter(Q(server_id=server.id) | Q(server__isnull=True))
+            credential = visible_credential_queryset(self.user, cand).order_by('id').first()
             self.credential_id = credential.id if credential else None
+            if credential is None:
+                raise Exception('该服务器没有你可用的凭据，请联系运维在「凭据管理」中调整可见范围')
 
         # 资产授权关卡：浏览器直连（URL 带 JWT）这条路径同样要过 ServerGrant，
         # 否则"只被授权了 3 台机器"的开发/测试可以照 list 连任意服务器。

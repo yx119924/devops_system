@@ -227,10 +227,16 @@ class ServerViewSet(CustomModelViewSet):
         ``private_key`` 在序列化器里是 ``write_only``，明文永远不会出后端。
         真正的操作授权仍由 WS 建连时的 ``require_access(...)`` 把关（要求 write 级别），
         这里只控制"看不看得到可选列表"。
+
+        ★ 必须走 ``visible_credential_queryset``，不能自己拼
+          ``Q(server_id=...) | Q(server__isnull=True)``。
+          2026-12-04 实测踩过：``require_access`` 已能拦住登录（报"无权使用"），
+          但本接口当时自己拼条件，绕过了档位过滤 ⇒ 下拉照样列出 ``manager``(admin 档)。
+          闸门是"一处判定"，凡是吐凭据列表的地方都只能复用它。
         """
         from django.db.models import Q
 
-        from dvadmin.bastion.access import visible_server_ids
+        from dvadmin.bastion.access import visible_credential_queryset, visible_server_ids
         from dvadmin.bastion.models import Credential
 
         server = Server.objects.filter(pk=pk).first()
@@ -241,6 +247,7 @@ class ServerViewSet(CustomModelViewSet):
         if ids is not None and server.pk not in ids:
             return ErrorResponse(msg='无权访问该服务器')
 
-        qs = Credential.objects.filter(Q(server_id=server.pk) | Q(server__isnull=True))
+        base = Credential.objects.filter(Q(server_id=server.pk) | Q(server__isnull=True))
+        qs = visible_credential_queryset(request.user, base)
         data = qs.order_by('name').values('id', 'name', 'username', 'auth_type', 'server')
         return DetailResponse(data=list(data), msg="获取成功")
