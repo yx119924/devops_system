@@ -186,7 +186,12 @@ def record_build(source, job, *, parameters=None, user=None, source_type='page',
             pipeline_run_id=pipeline_run_id or None,
             status='pending',
             creator=user if getattr(user, 'pk', None) else None,
-            modifier=user_label(user) or None,
+            # ★ modifier 的语义是 **user.id**，不是姓名也不是账号。
+            #   `CustomModelSerializer.get_modifier_name()` 拿它当主键查
+            #   `Users.objects.filter(id=instance.modifier)`；写人名不会在写入时报错，
+            #   而是在**列表序列化**时抛 `Field 'id' expected a number but got '刘世宏'`
+            #   —— 表现为"构建触发成功、台账页打不开"。2026-12-07 实测踩到。
+            modifier=str(user.pk) if getattr(user, 'pk', None) else None,
         )
     except Exception:                                              # noqa: BLE001
         logger.exception('写构建台账失败（job=%s），已跳过，不影响构建本身', job)
