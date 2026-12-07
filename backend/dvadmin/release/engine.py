@@ -33,6 +33,7 @@ SSH / 等 Jenkins 出结果动辄几十秒。若把整个节点执行包在 ``se
 那时的"当前用户"没有意义；授权必须在**人按下按钮的那一刻**成立。
 """
 import copy
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -45,6 +46,7 @@ from dvadmin.bastion.access import is_asset_admin, require_access
 from dvadmin.bastion.models import CommandLog, Credential, is_dangerous_command
 from dvadmin.bastion.ssh_client import ssh_exec
 from dvadmin.cmdb.models import Server
+from dvadmin.jenkins.build_record import apply_build_info, record_build
 from dvadmin.jenkins.models import JenkinsServer
 from dvadmin.jenkins.views.jenkins import jenkins_auth
 from dvadmin.release.models import (
@@ -52,6 +54,8 @@ from dvadmin.release.models import (
     PipelineRun, RUN_FINAL_STATUS,
 )
 from dvadmin.release.ssh_sftp import resolve_local_path, sftp_put
+
+logger = logging.getLogger(__name__)
 
 # 单节点（命令/检查/上传）的**总时长**上限：所有目标共用这一个预算。
 #
@@ -491,7 +495,7 @@ def execute_node(run, nrun):
     if node_type == 'upload':
         return _exec_upload(pipeline, nrun, cfg, params)
     if node_type == 'build':
-        return _exec_build(cfg, params)
+        return _exec_build(cfg, params, run=run, nrun=nrun)
     if node_type == 'notify':
         return _exec_notify(run, nrun, cfg, params)
     return False, '未知的节点类型：%s' % node_type, []
@@ -659,8 +663,10 @@ def _jenkins_path(job):
 
 def _jenkins_last_build(session, base, jpath, auth):
     try:
+        # ★ tree 里带上 duration / timestamp：构建台账要用它们算开始/结束时间与耗时。
+        #   多这两个字段不增加请求次数，只是同一响应里多读两个键。
         resp = session.get(base + jpath + '/lastBuild/api/json',
-                           auth=auth, params={'tree': 'number,building,result'},
+                           auth=auth, params={'tree': 'number,building,result,duration,timestamp'},
                            timeout=15, allow_redirects=False)
         if resp.status_code != 200:
             return None
@@ -675,6 +681,9 @@ def _jenkins_trigger(session, base, jpath, auth, parameters):
 
     与 `jenkins/views/jenkins.py::build` 同一套逻辑：参数化 Job（含参数只写在
     Jenkinsfile 里的 Pipeline Job）走 `/build` 会返回 400 "Nothing is submitted"。
+
+    返回 ``(ok, err, queue_url)``。★ 第三个返回值是构建台账要用的队列地址 ——
+    没有它就只能拿 `lastBuild` 反查，两个人同时点同一个 Job 会串号。
     """
     headers = {}
     crumb = _jenkins_crumb(session, base, auth)
@@ -689,22 +698,23 @@ def _jenkins_trigger(session, base, jpath, auth, parameters):
     endpoint = 'buildWithParameters' if parameters else 'build'
     resp = _post(endpoint)
     if resp.status_code in (200, 201, 302):
-        return True, ''
+        return True, '', (resp.headers.get('Location') or '')
     if resp.status_code == 400 and endpoint == 'build':
         resp = _post('buildWithParameters')
         if resp.status_code in (200, 201, 302):
-            return True, ''
+            return True, '', (resp.headers.get('Location') or '')
     if resp.status_code == 403:
         # crumb 过期：重取一次再试
         crumb = _jenkins_crumb(session, base, auth)
         headers = {crumb[0]: crumb[1]} if crumb else {}
         resp = _post(endpoint)
         if resp.status_code in (200, 201, 302):
-            return True, ''
-    return False, 'HTTP %s' % resp.status_code
+            return True, '', (resp.headers.get('Location') or '')
+    return False, 'HTTP %s' % resp.status_code, ''
 
 
-def _exec_build(cfg, params):
+def _exec_build(cfg, params, run=None, nrun=None):
+    """Jenkins 构建节点。``run`` / ``nrun`` 用于写构建台账（触发人、来源）。"""
     sid = cfg.get('jenkins_server_id')
     job = render_text(cfg.get('job') or '', params).strip()
     if not sid:
@@ -738,12 +748,23 @@ def _exec_build(cfg, params):
     if before and before.get('building'):
         return False, '该 Job 正在构建中（#%s），请等它结束后再执行流水线' % before_number, []
 
-    ok, err = _jenkins_trigger(session, base, jpath, auth, build_params)
+    ok, err, queue_url = _jenkins_trigger(session, base, jpath, auth, build_params)
     if not ok:
         return False, '触发构建失败：%s（Job=%s）' % (err, job), []
 
+    # ★ 构建台账的**第二条入口**：流水线的「构建」节点是自己实现的一套
+    #   trigger/lastBuild 逻辑，根本不经过 `jenkins/views/jenkins.py::build`。
+    #   漏了这里，从流水线发出去的构建就一条都查不到是谁点的。
+    rec = None
+    if run is not None:
+        rec = record_build(
+            source, job, parameters=build_params,
+            user=getattr(run, 'creator', None), source_type='pipeline',
+            queue_url=queue_url, pipeline_run_id=getattr(run, 'pk', None),
+        )
+
     deadline = time.monotonic() + wait
-    result, number = None, None
+    result, number, last_info = None, None, None
     while time.monotonic() < deadline:
         time.sleep(BUILD_POLL_INTERVAL)
         info = _jenkins_last_build(session, base, jpath, auth)
@@ -751,7 +772,11 @@ def _exec_build(cfg, params):
             continue
         num = info.get('number')
         if before_number is not None and num == before_number:
+            # ★ 还是**上一次**的构建（新构建尚未分配号），不是本次结果。
+            #   这里**不能**更新 last_info —— 否则等待超时会把上一次的结果
+            #   写到本次台账上，正好制造我们要避免的那种串号。
             continue
+        last_info = info
         number = num
         if info.get('building'):
             continue
@@ -759,6 +784,19 @@ def _exec_build(cfg, params):
         break
 
     duration = round(time.monotonic() - started, 3)
+
+    # ★ 结果已经在这只手里了，直接落盘 —— 不必再让回填流程发一次 HTTP 去查
+    if rec is not None:
+        try:
+            if last_info:
+                apply_build_info(rec, last_info, source)
+            else:
+                rec.last_sync_at = timezone.now()
+                rec.description = '触发后 %d 秒内未取到构建信息，交给构建记录页回填' % wait
+                rec.save()
+        except Exception:                                          # noqa: BLE001
+            logger.warning('回填流水线构建台账失败 id=%s', rec.pk, exc_info=True)
+
     if number is None or result is None:
         return False, ('等待构建结果超时（%d 秒）：构建可能仍在 Jenkins 上运行，'
                        '请到 Jenkins 查看 #%s' % (wait, number or '?')), [{

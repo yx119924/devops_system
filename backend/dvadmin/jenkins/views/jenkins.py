@@ -22,6 +22,7 @@ from rest_framework import mixins, serializers, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import BasePermission, IsAuthenticated
 
+from dvadmin.jenkins.build_record import record_build
 from dvadmin.jenkins.models import JenkinsServer, JenkinsRolePermission
 from dvadmin.utils.json_response import DetailResponse, ErrorResponse
 from dvadmin.utils.serializers import CustomModelSerializer
@@ -852,6 +853,12 @@ class JenkinsServerViewSet(CustomModelViewSet):
 
         if code in (200, 201):
             queue_url = resp.headers.get('Location', '')
+            # ★ 构建台账：Jenkins 只认共用账号（Console 永远是 Started by user jenkins），
+            #   真正点按钮的人只存在这张表里。record_build 内部吞掉所有异常，
+            #   记账失败不会把发版带崩。
+            record_build(source, job, parameters=parameters,
+                         user=getattr(request, 'user', None), source_type='page',
+                         queue_url=queue_url, request=request)
             return DetailResponse(data={'status': 'ok', 'job': job, 'queue_url': queue_url},
                                   msg=f"已触发构建：{job}")
         # Refresh crumb in the same session so the cookie and crumb stay paired.
@@ -865,6 +872,11 @@ class JenkinsServerViewSet(CustomModelViewSet):
             except Exception as e:
                 return ErrorResponse(msg=str(e))
             if code in (200, 201):
+                # ★ 403 重试成功也是"触发了构建"，必须同样进台账。
+                #   这一条容易漏：主路径已经记过了，重试分支是另一条出口。
+                record_build(source, job, parameters=parameters,
+                             user=getattr(request, 'user', None), source_type='page',
+                             queue_url=resp.headers.get('Location', ''), request=request)
                 return DetailResponse(data={'status': 'ok', 'job': job}, msg=f"已触发构建：{job}")
         return ErrorResponse(msg=f"触发构建失败 HTTP {code}：{str(body)[:300]}")
 
