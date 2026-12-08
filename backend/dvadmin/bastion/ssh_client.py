@@ -41,6 +41,57 @@ def _load_private_key(key_str):
     raise Exception(f'私钥加载失败：{msg}')
 
 
+def build_connect_kwargs(host, port, username, auth_type, password=None, private_key=None,
+                         connect_timeout=10):
+    """组装 ``SSHClient.connect()`` 参数。
+
+    抽出来是为了让命令执行（``ssh_exec``）与文件传输（``open_sftp``）**用同一套**
+    连接参数 —— 两处各写一遍，迟早在超时/私钥处理上跑偏（例如一边 ``look_for_keys=True``
+    就会去读堡垒机自己的 ~/.ssh，用它自己的 key 去登目标机）。
+    """
+    kwargs = {
+        'hostname': host,
+        'port': int(port or 22),
+        'username': username or 'root',
+        'timeout': max(3, int(connect_timeout or 10)),
+        'allow_agent': False,
+        'look_for_keys': False,
+        'banner_timeout': max(3, int(connect_timeout or 10)),
+        'auth_timeout': max(3, int(connect_timeout or 10)),
+    }
+    if auth_type == 'private_key':
+        kwargs['pkey'] = _load_private_key(private_key)
+    else:
+        kwargs['password'] = password
+    return kwargs
+
+
+def open_sftp(host, port, username, auth_type, password=None, private_key=None,
+              connect_timeout=10, timeout=30):
+    """建立 SSH 连接并打开一条 SFTP 通道。
+
+    返回 ``(client, sftp)`` —— **调用方负责关闭 sftp 与 client**（``finally`` 里关）。
+    不做连接池：文件传输是低频操作，长连接反而会在多 worker 下泄漏；
+    每次动作重新握手，代价约 100~300ms（内网），换来「不会串到别人的会话」。
+
+    ``timeout`` 是 SFTP 通道的读写超时（秒）：大文件上传/下载时单次 read/write
+    可能超过这个值吗？不会 —— 超时约束的是**单次 socket 操作**，不是整个传输。
+    """
+    client = verified_client()
+    client.connect(**build_connect_kwargs(host, port, username, auth_type, password,
+                                          private_key, connect_timeout))
+    try:
+        sftp = client.open_sftp()
+        sftp.get_channel().settimeout(max(5, int(timeout or 30)))
+        return client, sftp
+    except Exception:
+        try:
+            client.close()
+        except Exception:
+            pass
+        raise
+
+
 def ssh_exec(host, port, username, auth_type, password=None, private_key=None,
              command=None, timeout=30, connect_timeout=10):
     """
@@ -59,21 +110,8 @@ def ssh_exec(host, port, username, auth_type, password=None, private_key=None,
     """
     started = time.time()
     client = verified_client()
-
-    kwargs = {
-        'hostname': host,
-        'port': int(port or 22),
-        'username': username or 'root',
-        'timeout': max(3, int(connect_timeout or 10)),
-        'allow_agent': False,
-        'look_for_keys': False,
-        'banner_timeout': max(3, int(connect_timeout or 10)),
-        'auth_timeout': max(3, int(connect_timeout or 10)),
-    }
-    if auth_type == 'private_key':
-        kwargs['pkey'] = _load_private_key(private_key)
-    else:
-        kwargs['password'] = password
+    kwargs = build_connect_kwargs(host, port, username, auth_type, password, private_key,
+                                  connect_timeout)
 
     try:
         client.connect(**kwargs)
