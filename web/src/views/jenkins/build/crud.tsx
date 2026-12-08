@@ -1,5 +1,6 @@
 import * as api from './api';
 import { dict, CreateCrudOptionsProps, CreateCrudOptionsRet } from '@fast-crud/fast-crud';
+import { computed } from 'vue';
 import { BtnPermissionStore } from '/@/stores/btnPermission';
 
 /** 参数对象压成一行摘要：`BRANCH=main  TAG=v1.2.3` */
@@ -29,6 +30,12 @@ export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOp
 	const btnStore = BtnPermissionStore();
 	const hasAuth = (code: string) => (btnStore.data || []).includes(code);
 
+	// ★★ 必须是 ComputedRef，不能写成 `show: (ctx) => ...`。
+	//   fast-crud 的 `show` 只认 boolean / ComputedRef —— 传函数对象会被当作 truthy，
+	//   结果按钮**永远显示**，权限形同虚设（2026-12-08 实测：开发账号仍看到「到 Jenkins」）。
+	//   项目里既有的写法一律是 `show: compute(() => ...)` / `computed(() => ...)`。
+	const canSeeJenkins = computed(() => hasAuth('buildRecord:Jenkins'));
+
 	return {
 		crudOptions: {
 			request: { pageRequest },
@@ -51,8 +58,11 @@ export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOp
 						size: 'small',
 						// ★ 只给管理员/运维。注意这**不是安全边界**：Jenkins 允许匿名访问，
 						//   隐藏按钮只是减少误点，知道地址的人仍可直接打开 Jenkins 首页。
-						show: (ctx: any) => hasAuth('buildRecord:Jenkins') && !!ctx.row?.job_url,
-						click: (ctx: any) => window.open(ctx.row.job_url, '_blank'),
+						show: canSeeJenkins,
+						click: (ctx: any) => {
+							// show 拿不到行数据，所以 job_url 的存在性在这里兜底
+							if (ctx.row?.job_url) window.open(ctx.row.job_url, '_blank');
+						},
 					},
 					edit: { show: false },
 					remove: { show: false },
