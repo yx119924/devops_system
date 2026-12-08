@@ -285,11 +285,37 @@ export default defineComponent({
 			return uploadQueue;
 		};
 
+		/** ≤64M 走单请求（已验证的路径）；更大的走分片，绕开 nginx 100M 与整包解析 */
+		const SINGLE_LIMIT = 64 * 1024 * 1024;
+
+		const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 		const uploadOne = async (option: any) => {
 			if (!activeServer.value || !credentialId.value) return;
 			const file: File = option.file;
 			const target = path.value;
 
+			uploading.value = true;
+			uploadPercent.value = 0;
+			try {
+				if (file.size > SINGLE_LIMIT) {
+					await chunkedUpload(file, target);
+				} else {
+					await singleShotUpload(file, target);
+				}
+			} catch (e: any) {
+				// 用户点了取消（ElMessageBox 以字符串 'cancel' reject）
+				if (e !== 'cancel' && e !== 'close' && e?.message) {
+					ElMessage.error(e.message);
+				}
+			} finally {
+				uploading.value = false;
+				uploadPercent.value = 0;
+			}
+		};
+
+		/** 小文件：一次请求传完（后端 /upload/） */
+		const singleShotUpload = async (file: File, target: string) => {
 			const buildForm = (overwrite: boolean) => {
 				const form = new FormData();
 				form.append('server_id', String(activeServer.value!.id));
@@ -300,35 +326,104 @@ export default defineComponent({
 				return form;
 			};
 
-			uploading.value = true;
-			uploadPercent.value = 0;
+			let res: any;
 			try {
-				let res: any;
-				try {
-					res = await api.UploadFile(buildForm(false), (p) => (uploadPercent.value = p));
-				} catch (e: any) {
-					// 同名文件：后端用 ErrorResponse 返回，data.exists=true
-					if (!e?.data?.exists) return;
-					await ElMessageBox.confirm(`「${file.name}」已存在，是否覆盖？`, '覆盖确认', {
-						type: 'warning',
-						confirmButtonText: '覆盖',
-						cancelButtonText: '取消',
-					});
-					uploadPercent.value = 0;
-					res = await api.UploadFile(buildForm(true), (p) => (uploadPercent.value = p));
-				}
-				if (res?.code === 2000) {
-					ElMessage.success(`已上传「${file.name}」`);
-					await refresh();
-				}
+				res = await api.UploadFile(buildForm(false), (p) => (uploadPercent.value = p));
 			} catch (e: any) {
-				// 用户点了取消（ElMessageBox 以字符串 'cancel' reject）
-				if (e !== 'cancel' && e !== 'close') {
-					/* 其余错误已由拦截器提示 */
-				}
-			} finally {
-				uploading.value = false;
+				// 同名文件：后端用 ErrorResponse 返回，data.exists=true
+				if (!e?.data?.exists) throw e;
+				await ElMessageBox.confirm(`「${file.name}」已存在，是否覆盖？`, '覆盖确认', {
+					type: 'warning',
+					confirmButtonText: '覆盖',
+					cancelButtonText: '取消',
+				});
 				uploadPercent.value = 0;
+				res = await api.UploadFile(buildForm(true), (p) => (uploadPercent.value = p));
+			}
+			if (res?.code === 2000) {
+				ElMessage.success(`已上传「${file.name}」`);
+				await refresh();
+			}
+		};
+
+		/**
+		 * 大文件：init → 分片 → finish。
+		 *
+		 * 断点续传的"续"靠**指纹认领**：浏览器不允许页面自己读本地文件，
+		 * 所以刷新后必须重新选同一个文件，用「文件名 + 大小 + 修改时间」让后端
+		 * 认出这是同一个任务（4M/8M/16M 分片大小由后端 init 返回）。
+		 */
+		const chunkedUpload = async (file: File, target: string) => {
+			const basePayload: any = {
+				server_id: activeServer.value!.id,
+				credential_id: credentialId.value,
+				path: target,
+				name: file.name,
+				size: file.size,
+				mtime: file.lastModified,
+				fingerprint: `${file.name}|${file.size}|${file.lastModified}`,
+			};
+
+			let init: any;
+			try {
+				init = await api.UploadInit(basePayload);
+			} catch (e: any) {
+				// 同名文件：确认后再 init（先问再传，避免传完几个 G 才发现要覆盖）
+				if (!e?.data?.exists) throw e;
+				await ElMessageBox.confirm(
+					`目标目录已存在「${file.name}」（${humanSize(file.size)}），是否覆盖？`,
+					'覆盖确认',
+					{ type: 'warning', confirmButtonText: '覆盖', cancelButtonText: '取消' }
+				);
+				init = await api.UploadInit({ ...basePayload, overwrite: true });
+			}
+
+			const uploadId: string = init.data.upload_id;
+			const chunkSize: number = init.data.chunk_size || 4 * 1024 * 1024;
+			let offset: number = init.data.received || 0;
+			if (offset > 0) {
+				uploadPercent.value = Math.round((offset / file.size) * 100);
+				ElMessage.info(`检测到未完成的上传，从 ${uploadPercent.value}% 继续`);
+			}
+
+			while (offset < file.size) {
+				const end = Math.min(offset + chunkSize, file.size);
+				let next = offset;
+				let lastError: any = null;
+
+				for (let attempt = 0; attempt < 3; attempt += 1) {
+					try {
+						const form = new FormData();
+						form.append('upload_id', uploadId);
+						form.append('offset', String(offset));
+						form.append('chunk', file.slice(offset, end), 'chunk');
+						const res: any = await api.UploadChunk(form);
+						next = res.data.received;
+						lastError = null;
+						break;
+					} catch (e: any) {
+						lastError = e;
+						// 服务端回传了它的真实字节数：以它为准对齐，本片不算失败
+						if (e?.data?.received != null) {
+							next = e.data.received;
+							lastError = null;
+							break;
+						}
+						if (attempt < 2) await sleep(1000 * Math.pow(2, attempt));
+					}
+				}
+
+				if (lastError) throw lastError;
+				if (next === offset) throw new Error('分片没有前进，已停止上传（请刷新后重试）');
+				offset = next;
+				// 最后一片传完还要 finish 推送，进度先停在 99%，别让用户以为已经落盘
+				uploadPercent.value = Math.min(99, Math.round((offset / file.size) * 100));
+			}
+
+			const fin: any = await api.UploadFinish(uploadId);
+			if (fin?.code === 2000) {
+				ElMessage.success(`已上传「${file.name}」（${humanSize(file.size)}）`);
+				await refresh();
 			}
 		};
 

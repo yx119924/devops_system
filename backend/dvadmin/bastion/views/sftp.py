@@ -30,16 +30,37 @@
   当前对目录点击「下载」会给出明确提示。
 - 递归删除目录：只删空目录（``rmdir``）。带内容的目录请进目录后逐个删，
   避免"一次误点删掉整棵树"。
+
+大文件（分片 + 断点续传）
+-------------------------
+单请求上传受两重限制：nginx ``client_max_body_size``（当前 100M）与 Django ASGI
+把请求体整包读进内存。所以 >64M 的文件由前端改走分片：
+
+    init（建任务/认领断点） → chunk（按 offset 顺序追加）→ status（查进度）→ finish（推到目标机）
+
+- 分片大小由服务端给（4M / 8M / 16M 按文件大小自适应），前端不写死
+- 临时文件在 ``MEDIA_ROOT/transfer/``（与 media 同盘，finish 不用跨盘拷贝），24h 惰性清理
+- 断点认领靠「文件名 + 大小 + 修改时间」指纹；浏览器不允许页面自己读本地文件，
+  所以刷新后必须重新选同一个文件
+- 不建表：上传任务是短生命周期数据，加一张表要手写迁移，收益不值
 """
 
+import json
 import logging
+import os
 import posixpath
+import re
+import shutil
 import stat as stat_lib
+import time
+import uuid
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import quote
 
+from django.conf import settings
 from django.http import StreamingHttpResponse
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
@@ -121,24 +142,32 @@ def _friendly(exc):
     return text
 
 
-def _open(request):
-    """解析 server/credential → 授权 → 建连。失败抛 DRF 异常（统一错误响应）。"""
-    server_id = _int_param(request, 'server_id')
-    credential_id = _int_param(request, 'credential_id')
+def _load_target(request, server_id=None, credential_id=None):
+    """解析 server/credential 并做授权（不建连）。
 
-    server = Server.objects.filter(pk=server_id).first()
+    分片上传的每个请求都要重新判一次：授权可能在两次分片之间被收回，
+    「init 时能传」不等于「10 分钟后还能传」。
+    """
+    sid = _int_param(request, 'server_id') if server_id is None else server_id
+    cid = _int_param(request, 'credential_id') if credential_id is None else credential_id
+
+    server = Server.objects.filter(pk=sid).first()
     if server is None:
         raise ValidationError('服务器不存在或已被删除')
-    credential = Credential.objects.filter(pk=credential_id).first()
+    credential = Credential.objects.filter(pk=cid).first()
     if credential is None:
         raise ValidationError('凭据不存在或已被删除')
 
     # 资产授权（write）+ 凭据档位，一次判完
     require_access(request.user, server, credential, 'ssh')
+    return server, credential
 
+
+def _connect(server, credential):
+    """按已授权的 server/credential 建立 SFTP 连接。"""
     is_key = credential.auth_type == 'private_key'
     try:
-        client, sftp = open_sftp(
+        return open_sftp(
             server.ip,
             server.ssh_port or 22,
             credential.username,
@@ -149,6 +178,12 @@ def _open(request):
     except Exception as exc:                                    # noqa: BLE001
         logger.warning('SFTP 连接失败 server=%s(%s): %s', server.hostname, server.ip, exc)
         raise ValidationError('连接服务器失败：%s' % _friendly(exc))
+
+
+def _open(request):
+    """解析 server/credential → 授权 → 建连。失败抛 DRF 异常（统一错误响应）。"""
+    server, credential = _load_target(request)
+    client, sftp = _connect(server, credential)
     return server, client, sftp
 
 
@@ -427,3 +462,385 @@ class DeleteView(_SftpView):
             return ErrorResponse(msg='删除失败：%s' % _friendly(exc))
         finally:
             _close(sftp, client)
+
+
+# ===========================================================================
+# 8~11. 分片上传（大文件 + 断点续传）
+# ===========================================================================
+# 为什么不直接把 nginx 上限调大：
+#   单请求传 600M 要同时付四笔账 —— nginx 整份缓冲落盘、Django(ASGI) 整包读进内存、
+#   中间件再解析一遍、断网从头再来。分片后每片 4~16M，这四笔全部消失，
+#   而且天然支持续传与磁盘预检。
+#
+# 状态全部落在 **宿主机文件** 上（.part + .json 侧车），不建表：
+#   本项目手写迁移踩过坑（铁律：手写迁移要比属性），而上传任务是短生命周期数据，
+#   24h 惰性清理即可，不值得为它加一张表。
+#   代价：多 worker 并发下没有 DB 级事务，靠「同一 upload_id 的顺序写 + 文件锁」保证。
+DEFAULT_MAX_UPLOAD = 50 * 1024 ** 3        # 单文件上限 50G，可用 settings.SFTP_UPLOAD_MAX_SIZE 覆盖
+DEFAULT_UPLOAD_TTL = 24 * 3600             # 24h 无活动即清理
+MIN_FREE_MARGIN = 512 * 1024 ** 2          # 预留 512M，别把盘写满
+_UID_RE = re.compile(r'^[0-9a-f]{32}$')
+
+try:
+    import fcntl                            # noqa: F401  （Linux 才有；Windows 本地跑测试时降级为不加锁）
+except ImportError:                         # pragma: no cover
+    fcntl = None
+
+
+def _human_size(size):
+    value = float(size or 0)
+    for unit in ('B', 'KB', 'MB', 'GB', 'TB'):
+        if value < 1024 or unit == 'TB':
+            return ('%d %s' % (value, unit)) if unit == 'B' else ('%.1f %s' % (value, unit))
+        value /= 1024
+
+
+def _transfer_dir():
+    """分片临时目录：必须与 MEDIA_ROOT 同盘（否则 finish 时多一次跨盘拷贝）。
+
+    ★ MEDIA_ROOT 在本项目是**相对值** ``"media"``（settings.py:200），相对路径会随
+      进程 CWD 漂移 —— 必须锚到 BASE_DIR，否则容器里是 /backend/media、别处可能
+      变成另一个目录，两边对不上（铁律 #8：上传落盘与回读必须同一路径口径）。
+    """
+    root = Path(settings.BASE_DIR) / settings.MEDIA_ROOT / 'transfer'
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _meta_path(upload_id):
+    return _transfer_dir() / ('%s.json' % upload_id)
+
+
+def _part_path(upload_id):
+    return _transfer_dir() / ('%s.part' % upload_id)
+
+
+def _read_meta(upload_id):
+    """读任务元信息；upload_id 非法（防目录穿越）或不存在 → None。"""
+    if not upload_id or not _UID_RE.match(str(upload_id)):
+        return None
+    path = _meta_path(upload_id)
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
+def _write_meta(meta):
+    _meta_path(meta['upload_id']).write_text(
+        json.dumps(meta, ensure_ascii=False), encoding='utf-8')
+
+
+def _cleanup_expired(ttl=None):
+    """惰性清理：init / status 时顺手删掉过期任务与孤儿分片。
+
+    刻意不引 celery：临时文件清理是"错过一次也无所谓"的活，挂在请求上足够，
+    而且 celery 镜像里没有 paramiko（本项目已知），不该为清理再动镜像。
+    """
+    ttl = int(ttl or getattr(settings, 'SFTP_UPLOAD_TTL', DEFAULT_UPLOAD_TTL))
+    now = time.time()
+    for meta_file in _transfer_dir().glob('*.json'):
+        try:
+            updated = float(json.loads(meta_file.read_text(encoding='utf-8')).get('updated') or 0)
+        except (OSError, ValueError):
+            try:
+                updated = meta_file.stat().st_mtime
+            except OSError:
+                continue
+        if now - updated <= ttl:
+            continue
+        uid = meta_file.stem
+        for path in (_meta_path(uid), _part_path(uid)):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+    # 只有 .part 没有 .json 的孤儿（进程被杀在建 meta 之前）
+    for part in _transfer_dir().glob('*.part'):
+        try:
+            if _meta_path(part.stem).exists() or now - part.stat().st_mtime <= ttl:
+                continue
+            part.unlink()
+        except OSError:
+            pass
+
+
+def _chunk_size_for(size):
+    """分片大小随文件大小自适应。
+
+    4M 抗丢包最好，但 10G 就是 2560 次请求，每次都要过 JWT 查库 + 中间件 + DRF，
+    固定开销会累积；16M 仍远低于 nginx 100M 上限，单片失败重传也可接受。
+    """
+    if size <= 512 * 1024 ** 2:
+        return 4 * 1024 ** 2
+    if size <= 8 * 1024 ** 3:
+        return 8 * 1024 ** 2
+    return 16 * 1024 ** 2
+
+
+def _find_task(user_id, server_id, directory, name, size, fingerprint):
+    """按「人 + 机器 + 目录 + 文件名 + 大小 + 指纹」找未完成任务（断点续传的认领逻辑）。"""
+    for meta_file in _transfer_dir().glob('*.json'):
+        try:
+            meta = json.loads(meta_file.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if (int(meta.get('user_id') or 0) != int(user_id)
+                or int(meta.get('server_id') or 0) != int(server_id)
+                or meta.get('dir') != directory
+                or meta.get('name') != name
+                or int(meta.get('size') or 0) != int(size)
+                or (meta.get('fingerprint') or '') != fingerprint):
+            continue
+        part = _part_path(meta['upload_id'])
+        if not part.is_file():
+            continue
+        meta['received'] = part.stat().st_size
+        return meta
+    return None
+
+
+def _probe_remote(server, credential, directory, name):
+    """一次连接同时确认两件事：目标目录存在且是目录、目标文件是否已存在。
+
+    放在 init 而不是 finish：传了 10G 才发现目录写错/要覆盖，是最贵的失败。
+    """
+    client, sftp = _connect(server, credential)
+    try:
+        try:
+            st = sftp.stat(directory)
+        except OSError as exc:
+            if getattr(exc, 'errno', None) == 2:
+                raise ValidationError('目标目录不存在：%s' % directory)
+            raise
+        if not stat_lib.S_ISDIR(st.st_mode):
+            raise ValidationError('目标路径不是目录：%s' % directory)
+        try:
+            sftp.stat(_join(directory, name))
+            return True
+        except OSError as exc:
+            if getattr(exc, 'errno', None) == 2:
+                return False
+            raise
+    finally:
+        _close(sftp, client)
+
+
+class UploadInitView(_SftpView):
+    """开始/恢复一次分片上传。
+
+    两种结局：
+      · 命中未完成任务 → 返回已有 ``upload_id`` 与 ``received``（浏览器刷新后也能续）
+      · 新建任务 → 返回新 id、``received=0``、以及**服务端建议的分片大小**
+
+    同名覆盖检查放在这里而不是 finish：传了 10G 才发现要覆盖，是最贵的失败。
+    """
+
+    def post(self, request):
+        server, credential = _load_target(request)
+        size = _int_param(request, 'size')
+        directory = (_param(request, 'path') or '').strip() or '/'
+        name = posixpath.basename((_param(request, 'name') or '').replace('\\', '/')).strip()
+
+        if not name:
+            raise ValidationError('文件名不能为空')
+        if size <= 0:
+            raise ValidationError('文件大小必须大于 0')
+        if not directory.startswith('/'):
+            raise ValidationError('目标目录必须是绝对路径')
+        directory = posixpath.normpath(directory)
+
+        max_size = int(getattr(settings, 'SFTP_UPLOAD_MAX_SIZE', DEFAULT_MAX_UPLOAD))
+        if size > max_size:
+            return ErrorResponse(msg='文件超过单次上传上限（%s）' % _human_size(max_size))
+
+        fingerprint = (_param(request, 'fingerprint') or '').strip() or ('%s|%s' % (name, size))
+        overwrite = str(_param(request, 'overwrite', '0')).lower() in ('1', 'true', 'yes')
+
+        _cleanup_expired()
+
+        task = _find_task(request.user.id, server.pk, directory, name, size, fingerprint)
+        if task:
+            return DetailResponse(data={
+                'upload_id': task['upload_id'],
+                'received': task['received'],
+                'chunk_size': _chunk_size_for(size),
+                'resumed': True,
+            }, msg='已恢复上次未完成的上传')
+
+        # 无论是否覆盖，都先探一次：目录不存在要在"开始传之前"就失败
+        try:
+            remote_exists = _probe_remote(server, credential, directory, name)
+        except ValidationError:
+            raise
+        except Exception as exc:                                # noqa: BLE001
+            logger.warning('SFTP 检查目标失败 %s:%s %s', server.ip, directory, exc)
+            return ErrorResponse(msg='检查目标目录失败：%s' % _friendly(exc))
+
+        if remote_exists and not overwrite:
+            return ErrorResponse(
+                data={'exists': True, 'path': _join(directory, name)},
+                msg='目标目录已存在同名文件「%s」，覆盖请确认后重试' % name)
+
+        free = shutil.disk_usage(str(_transfer_dir())).free
+        if free < size + MIN_FREE_MARGIN:
+            return ErrorResponse(msg='堡垒机临时空间不足：本次需要 %s，当前可用 %s'
+                                     % (_human_size(size + MIN_FREE_MARGIN), _human_size(free)))
+
+        upload_id = uuid.uuid4().hex
+        _part_path(upload_id).touch()
+        now = time.time()
+        _write_meta({
+            'upload_id': upload_id,
+            'user_id': request.user.id,
+            'server_id': server.pk,
+            'credential_id': credential.pk,
+            'dir': directory,
+            'name': name,
+            'size': size,
+            'fingerprint': fingerprint,
+            'created': now,
+            'updated': now,
+        })
+        return DetailResponse(data={
+            'upload_id': upload_id,
+            'received': 0,
+            'chunk_size': _chunk_size_for(size),
+            'resumed': False,
+        }, msg='可以开始上传')
+
+
+class UploadChunkView(_SftpView):
+    """追加一个分片。
+
+    ★ 只接受**严格顺序**：``offset`` 必须等于当前已收字节数，否则回传真实
+      ``received`` 让前端对齐。允许乱序就得维护空洞位图，复杂度不值当；
+      而浏览器侧本来就是串行发片的。
+    """
+
+    def post(self, request):
+        upload_id = _param(request, 'upload_id')
+        offset = _int_param(request, 'offset')
+        meta = _read_meta(upload_id)
+        if meta is None:
+            return ErrorResponse(msg='上传任务不存在或已过期，请重新上传')
+
+        if int(meta.get('user_id') or 0) != request.user.id:
+            raise PermissionDenied('无权操作该上传任务')
+
+        # 每个分片都重新判一次授权：传 10G 的过程中权限可能被收回
+        server, credential = _load_target(request, meta.get('server_id'), meta.get('credential_id'))
+
+        chunk = request.FILES.get('chunk')
+        if chunk is None:
+            return ErrorResponse(msg='未收到分片（字段名应为 chunk）')
+
+        part = _part_path(upload_id)
+        if not part.is_file():
+            return ErrorResponse(msg='分片文件已丢失，请重新上传')
+
+        try:
+            # 文件锁防止同一任务的并发分片互相覆盖；with 退出即关闭 + 自动释放锁
+            with open(part, 'r+b') as fp:
+                if fcntl is not None:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+                current = fp.seek(0, os.SEEK_END)
+                if offset != current:
+                    return ErrorResponse(
+                        data={'received': current, 'total': meta.get('size')},
+                        msg='分片位置不一致，已对齐到 %d 字节' % current)
+                fp.write(chunk.read())
+                fp.flush()
+                received = fp.tell()
+        except OSError as exc:
+            logger.warning('SFTP 分片落盘失败 %s: %s', upload_id, exc)
+            return ErrorResponse(msg='分片写入失败：%s' % _friendly(exc))
+
+        meta['received'] = received
+        meta['updated'] = time.time()
+        _write_meta(meta)
+        return DetailResponse(data={'received': received, 'total': meta.get('size')}, msg='分片已接收')
+
+
+class UploadStatusView(_SftpView):
+    """查询任务进度（刷新页面后前端用它/``init`` 对齐断点）。"""
+
+    def get(self, request):
+        upload_id = request.query_params.get('upload_id')
+        meta = _read_meta(upload_id)
+        if meta is None:
+            return ErrorResponse(msg='上传任务不存在或已过期')
+        if int(meta.get('user_id') or 0) != request.user.id:
+            raise PermissionDenied('无权查看该上传任务')
+
+        _cleanup_expired()
+
+        part = _part_path(upload_id)
+        received = part.stat().st_size if part.is_file() else 0
+        total = int(meta.get('size') or 0)
+        return DetailResponse(data={
+            'upload_id': upload_id,
+            'received': received,
+            'total': total,
+            'status': 'ready' if received >= total else 'uploading',
+            'chunk_size': _chunk_size_for(total),
+        }, msg='获取成功')
+
+
+class UploadFinishView(_SftpView):
+    """收尾：把临时文件推到目标机。
+
+    这一步是「堡垒机 → 目标机」的第二跳，通常比浏览器上传快得多（内网）；
+    推失败**不要重传浏览器侧** —— 临时文件还在，重试 finish 即可。
+    """
+
+    def post(self, request):
+        upload_id = _param(request, 'upload_id')
+        meta = _read_meta(upload_id)
+        if meta is None:
+            return ErrorResponse(msg='上传任务不存在或已过期，请重新上传')
+        if int(meta.get('user_id') or 0) != request.user.id:
+            raise PermissionDenied('无权操作该上传任务')
+
+        server, credential = _load_target(request, meta.get('server_id'), meta.get('credential_id'))
+
+        part = _part_path(upload_id)
+        if not part.is_file():
+            return ErrorResponse(msg='分片文件已丢失，请重新上传')
+        received = part.stat().st_size
+        total = int(meta.get('size') or 0)
+        if received != total:
+            return ErrorResponse(data={'received': received, 'total': total},
+                                 msg='文件尚未上传完整（%s / %s），请继续上传'
+                                     % (_human_size(received), _human_size(total)))
+
+        directory = meta.get('dir') or '/'
+        target = _join(directory, meta.get('name'))
+        client, sftp = _connect(server, credential)
+        try:
+            st = sftp.stat(directory)
+            if not stat_lib.S_ISDIR(st.st_mode):
+                raise ValidationError('目标路径不是目录：%s' % directory)
+            with open(part, 'rb') as fp:
+                sftp.putfo(fp, target, file_size=total)
+            remote_stat = sftp.stat(target)
+            if int(getattr(remote_stat, 'st_size', 0) or 0) != total:
+                return ErrorResponse(msg='远端写入不完整（%s / %s），请重试一次'
+                                         % (_human_size(getattr(remote_stat, 'st_size', 0)),
+                                            _human_size(total)))
+        except ValidationError:
+            raise
+        except Exception as exc:                                # noqa: BLE001
+            logger.warning('SFTP 收尾推送失败 %s -> %s: %s', server.ip, target, exc)
+            return ErrorResponse(msg='写入目标机失败：%s（可重试完成，无需重新上传）' % _friendly(exc))
+        finally:
+            _close(sftp, client)
+
+        for path in (part, _meta_path(upload_id)):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        return DetailResponse(data={'path': target, 'size': total}, msg='上传完成')

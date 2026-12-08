@@ -10,6 +10,8 @@ export const apiPrefix = '/bastion/sftp/';
  */
 const CONNECT_TIMEOUT = 20000;
 const TRANSFER_TIMEOUT = 0;
+/** 单片上传：最大 16M 一片，给 3 分钟足够；超时要能失败重试，不能 0（挂死） */
+const CHUNK_TIMEOUT = 180000;
 
 /** 我能操作的（write 级别）在线服务器 */
 export function GetServers() {
@@ -37,6 +39,54 @@ export function UploadFile(form: FormData, onProgress?: (percent: number) => voi
 		onUploadProgress: (e: any) => {
 			if (onProgress && e.total) onProgress(Math.min(100, Math.round((e.loaded / e.total) * 100)));
 		},
+	});
+}
+
+/**
+ * 分片上传四步：
+ *   init（建任务/认领断点）→ chunk（按 offset 顺序追加）→ status（查进度）→ finish（推到目标机）
+ *
+ * 分片大小由后端 init 返回（4M/8M/16M 按文件大小自适应），前端不写死。
+ */
+export function UploadInit(payload: {
+	server_id: number;
+	credential_id: number;
+	path: string;
+	name: string;
+	size: number;
+	mtime?: number;
+	fingerprint?: string;
+	overwrite?: boolean;
+}) {
+	return request({ url: apiPrefix + 'upload/init/', method: 'post', data: payload, timeout: CONNECT_TIMEOUT });
+}
+
+export function UploadChunk(form: FormData) {
+	return request({
+		url: apiPrefix + 'upload/chunk/',
+		method: 'post',
+		data: form,
+		headers: { 'Content-Type': 'multipart/form-data' },
+		timeout: CHUNK_TIMEOUT,
+	});
+}
+
+export function UploadStatus(uploadId: string) {
+	return request({
+		url: apiPrefix + 'upload/status/',
+		method: 'get',
+		params: { upload_id: uploadId },
+		timeout: CONNECT_TIMEOUT,
+	});
+}
+
+export function UploadFinish(uploadId: string) {
+	return request({
+		url: apiPrefix + 'upload/finish/',
+		method: 'post',
+		data: { upload_id: uploadId },
+		// finish 是「堡垒机 → 目标机」那一跳，几 G 的文件可能几分钟；不设超时
+		timeout: TRANSFER_TIMEOUT,
 	});
 }
 
