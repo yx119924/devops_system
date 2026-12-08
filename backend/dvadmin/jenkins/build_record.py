@@ -148,6 +148,31 @@ def client_ip(request):
     return (xff or meta.get('REMOTE_ADDR') or '')[:64]
 
 
+def sees_all_records(user):
+    """该用户能否看到**全部**构建台账。
+
+    超管 / 运维 → True；其余 → 只看自己触发的。判据复用 `is_asset_admin`
+    （= 超管 or 持有 `server:Create/Update/Delete` 任一按钮），与
+    `bastion/access.py`、`bastion/credential_scope.py` 保持同一口径。
+
+    ★ 为什么不用 DVAdmin 自带的「仅本人」数据级权限（data_range=0）
+      它是 `filter(creator=user, dept_belong_id=user_dept_id)`，而台账写入时
+      **没有设置 `dept_belong_id`**（`record_build` 只写 `creator`）⇒ 用它会让
+      所有人（包括管理员）都查不到记录。所以可见范围在这里显式实现。
+    """
+    if user is None or not getattr(user, 'pk', None):
+        return False
+    if getattr(user, 'is_superuser', False):
+        return True
+    try:
+        from dvadmin.bastion.access import is_asset_admin
+        return bool(is_asset_admin(user))
+    except Exception:                                              # noqa: BLE001
+        # 判不出来就退回"只看自己" —— 可见范围宁可窄，不能默认放开
+        logger.warning('判定运维身份失败，按"只看自己"处理', exc_info=True)
+        return False
+
+
 def _ts_to_dt(ms):
     """Jenkins 的 timestamp 是毫秒 epoch。
 
@@ -255,15 +280,37 @@ def _fetch_recent_builds(session, base, auth, jpath):
 
 
 def _apply_build(rec, info, source=None):
-    """把 Jenkins 的 build 详情写进记录。返回是否发生变化。"""
+    """把 Jenkins 的 build 详情写进记录。返回是否发生变化。
+
+    ★ 判断顺序：**先看 `building`，再看 `result`**（2026-12-08 修，事故级）
+      Jenkins Pipeline 的 stages 一跑完就把 `result` 写成 `SUCCESS`，但后面的
+      `post` 块（通知 / 归档 / 清理）**还在执行** —— 此时 `building=true`、`duration=0`。
+      若按 `result` 先定终态，会把"还在收尾"的构建判成成功；而 `success` 属
+      `SYNC_SKIP_STATUS`（终态），后续 sync 不再刷新 ⇒ **误判永不纠正**。
+      实测现场：23 条台账里 5 条（22%）都是这么错的，#54 更像一条绿色假成功。
+    """
     changed = False
     number = info.get('number')
     if number is not None and rec.build_number != number:
         rec.build_number = int(number)
         changed = True
 
+    building = bool(info.get('building'))
     result = (info.get('result') or '').upper()
-    if result:
+
+    started = _ts_to_dt(info.get('timestamp'))
+    if started and rec.started_at != started:
+        rec.started_at = started
+        changed = True
+
+    if building:
+        # 构建没结束：只推进到 running。
+        # ★ 绝不写 result_raw / duration_ms / finished_at —— 那三个只在终态有意义，
+        #   提前写进去就等于给了"成功"的外观，而终态之后不会再被纠正。
+        if rec.status != 'running':
+            rec.status = 'running'
+            changed = True
+    elif result:
         if rec.result_raw != result:
             rec.result_raw = result
             changed = True
@@ -271,27 +318,27 @@ def _apply_build(rec, info, source=None):
         if rec.status != new_status:
             rec.status = new_status
             changed = True
-    elif info.get('building'):
-        if rec.status != 'running':
-            rec.status = 'running'
-            changed = True
 
-    started = _ts_to_dt(info.get('timestamp'))
-    if started and rec.started_at != started:
-        rec.started_at = started
-        changed = True
-
-    duration = info.get('duration')
-    if duration:
-        if rec.duration_ms != int(duration):
-            rec.duration_ms = int(duration)
-            changed = True
-        # 结束时间 = 开始 + 耗时（Jenkins 不直接给 finish 时间戳）
-        if rec.started_at:
-            finished = rec.started_at + timedelta(milliseconds=int(duration))
-            if rec.finished_at != finished:
-                rec.finished_at = finished
+        duration = info.get('duration')
+        if duration:
+            if rec.duration_ms != int(duration):
+                rec.duration_ms = int(duration)
                 changed = True
+            # 结束时间 = 开始 + 耗时（Jenkins 不直接给 finish 时间戳）
+            if rec.started_at:
+                finished = rec.started_at + timedelta(milliseconds=int(duration))
+                if rec.finished_at != finished:
+                    rec.finished_at = finished
+                    changed = True
+        elif rec.finished_at is None:
+            # ★ 不变式：**终态必须有结束时间**。
+            #   否则「success 但 finished_at 为空」跟"提前判成功"看不出区别，
+            #   清理与巡检都没法用它判断数据是否可信。
+            #   Jenkins 偶尔不返回 duration（极短构建），用当前时刻兜底并注明来源。
+            rec.finished_at = timezone.now()
+            note = 'Jenkins 未返回耗时，结束时间按入库时刻估算'
+            rec.description = ('%s；%s' % (rec.description, note)) if rec.description else note
+            changed = True
 
     # ★ 用调用方传入的 source，避免 rec.server 触发 N+1 查询
     source = source if source is not None else rec.server
@@ -420,8 +467,11 @@ def _sync_one(session, base, auth, rec, source=None):
     return 'updated' if changed else 'skipped'
 
 
-def sync_records(ids=None, limit=30, budget_seconds=8.0):
+def sync_records(ids=None, limit=30, budget_seconds=8.0, only_creator=None):
     """回填非终态记录。前端列表页打开/轮询时调用。
+
+    ``only_creator``：传 User 时只刷该用户自己触发的记录。普通账号调 sync 时
+    必须传它 —— 否则一个只能看自己记录的人，能通过轮询把**别人**的记录推进状态。
 
     ★ 为什么要预算（budget_seconds）
       全站只有 4 个 uvicorn worker（`docker_start.sh:5 --workers 4`），
@@ -439,14 +489,18 @@ def sync_records(ids=None, limit=30, budget_seconds=8.0):
     if ids:
         # 指定了 id（详情页「刷新本条」）：直接刷这批，不参与分批，
         # 否则刚触发的那条会被「最近 10 分钟」批次挤掉。
-        queue = list(JenkinsBuildRecord.objects.select_related('server')
-                     .filter(pk__in=list(ids)[:limit]))
+        qs = JenkinsBuildRecord.objects.select_related('server').filter(pk__in=list(ids)[:limit])
+        if only_creator is not None:
+            qs = qs.filter(creator=only_creator)
+        queue = list(qs)
         stats['remaining'] = 0
     else:
         # ★ select_related：一条记录一次 server 查询会变成 N+1（30 条就要 30 次）
         base_qs = JenkinsBuildRecord.objects.select_related('server').exclude(
             status__in=SYNC_SKIP_STATUS).filter(
             create_datetime__gte=now - timedelta(days=SYNC_LOOKBACK_DAYS))
+        if only_creator is not None:
+            base_qs = base_qs.filter(creator=only_creator)
 
         recent = list(base_qs.filter(create_datetime__gte=now - timedelta(minutes=10))
                       .order_by('create_datetime')[:limit])

@@ -18,7 +18,7 @@ MenuButton，漏一条那个接口对非超管恒返回业务码 4000）：
 from rest_framework import serializers
 from rest_framework.decorators import action
 
-from dvadmin.jenkins.build_record import sync_records
+from dvadmin.jenkins.build_record import sees_all_records, sync_records
 from dvadmin.jenkins.models import JenkinsBuildRecord
 from dvadmin.utils.json_response import DetailResponse, ErrorResponse
 from dvadmin.utils.serializers import CustomModelSerializer
@@ -52,6 +52,25 @@ class JenkinsBuildRecordViewSet(CustomModelViewSet):
     #   一起清掉，所有搜索框静默返回全量（2026-11-09 踩过，13 个 ViewSet 中招）。
     disable_dept_scope = True
 
+    def get_queryset(self):
+        """数据可见范围：**超管 / 运维看全部，其他人只看自己触发的**。
+
+        ★ 为什么在 `creator` 上过滤而不是用 DVAdmin 的「仅本人」数据级权限：
+          那套是 `filter(creator=user, dept_belong_id=user_dept_id)`，而台账写入时
+          没有设置 `dept_belong_id`（只写 `creator`）⇒ 用了会所有人都查不到。
+          判据见 `build_record.sees_all_records()`。
+
+        ★ 列表过滤只是第一层；`sync` 动作也必须同样收窄，
+          否则普通账号能通过轮询推进**别人**记录的状态（见下面的 sync）。
+        """
+        qs = super().get_queryset()
+        user = getattr(self.request, 'user', None)
+        if sees_all_records(user):
+            return qs
+        if user is None or not getattr(user, 'pk', None):
+            return qs.none()
+        return qs.filter(creator=user)
+
     @action(methods=['POST'], detail=False, url_path='sync')
     def sync(self, request, *args, **kwargs):
         """回填非终态记录。前端列表页打开 / 30 秒轮询时调用。
@@ -59,14 +78,20 @@ class JenkinsBuildRecordViewSet(CustomModelViewSet):
         可选 body：``{"ids": [1,2,3]}`` —— 只刷指定记录（详情抽屉的「刷新本条」）。
         不传则按「最近 10 分钟优先 + 更早欠账补齐」的顺序刷，单次最多 30 条、
         预算 8 秒（全站只有 4 个 uvicorn worker，不能让它占住一个槽）。
+
+        ★ 权限收窄：普通账号只刷**自己的**记录。否则一个只能看自己记录的人，
+          仍能通过这个接口推进别人的记录状态（虽然读不到内容，但写副作用不该有）。
         """
         ids = None
         if isinstance(request.data, dict):
             raw = request.data.get('ids')
             if isinstance(raw, (list, tuple)):
                 ids = [int(x) for x in raw if str(x).isdigit()][:30]
+
+        user = getattr(request, 'user', None)
+        only_creator = None if sees_all_records(user) else user
         try:
-            stats = sync_records(ids=ids)
+            stats = sync_records(ids=ids, only_creator=only_creator)
         except Exception as exc:                                   # noqa: BLE001
             return ErrorResponse(msg='回填失败：%s' % exc)
 

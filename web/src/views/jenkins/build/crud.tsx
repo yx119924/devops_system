@@ -1,5 +1,6 @@
 import * as api from './api';
 import { dict, CreateCrudOptionsProps, CreateCrudOptionsRet } from '@fast-crud/fast-crud';
+import { BtnPermissionStore } from '/@/stores/btnPermission';
 
 /** 参数对象压成一行摘要：`BRANCH=main  TAG=v1.2.3` */
 export function paramSummary(params: any) {
@@ -24,6 +25,10 @@ export function formatDuration(ms: number | null | undefined) {
 export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOptionsProps): CreateCrudOptionsRet {
 	const pageRequest = async (query: any) => await api.GetList(query);
 
+	// 按钮级权限：与后端 MenuButton 同源
+	const btnStore = BtnPermissionStore();
+	const hasAuth = (code: string) => (btnStore.data || []).includes(code);
+
 	return {
 		crudOptions: {
 			request: { pageRequest },
@@ -44,7 +49,9 @@ export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOp
 						text: '到 Jenkins',
 						type: 'text',
 						size: 'small',
-						show: (ctx: any) => !!ctx.row?.job_url,
+						// ★ 只给管理员/运维。注意这**不是安全边界**：Jenkins 允许匿名访问，
+						//   隐藏按钮只是减少误点，知道地址的人仍可直接打开 Jenkins 首页。
+						show: (ctx: any) => hasAuth('buildRecord:Jenkins') && !!ctx.row?.job_url,
 						click: (ctx: any) => window.open(ctx.row.job_url, '_blank'),
 					},
 					edit: { show: false },

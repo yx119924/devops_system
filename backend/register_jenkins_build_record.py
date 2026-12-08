@@ -67,7 +67,14 @@ BUTTONS = [
     ("jenkinsBuildRecord", "查询", "buildRecord:Search", "/api/jenkins/build_record/", GET),
     ("jenkinsBuildRecord", "查看", "buildRecord:View", "/api/jenkins/build_record/{id}/", GET),
     ("jenkinsBuildRecord", "刷新结果", "buildRecord:Sync", "/api/jenkins/build_record/sync/", POST),
+    # ★ 纯前端显隐开关（没有专属接口）：只给管理员/运维。
+    #   api 复用列表接口 —— MenuButton 的 api 用于 CustomPermission 匹配，
+    #   而"到 Jenkins"只是 window.open，不产生请求；这里借它做角色分档。
+    ("jenkinsBuildRecord", "到 Jenkins", "buildRecord:Jenkins", "/api/jenkins/build_record/", GET),
 ]
+
+# 只授给「管理员 + 运维」的按钮（其余按钮全员）
+ADMIN_ONLY_CODES = {"buildRecord:Jenkins"}
 
 
 def setup_django():
@@ -227,23 +234,73 @@ def main():
             cnt += 1 if c else 0
         print("[ok] 菜单授权：%d 个角色 → 新增 %d 条" % (len(all_roles), cnt))
 
+    # ---- 按钮授权：分两档 ----
+    # 全员：查询 / 查看 / 刷新结果（三个都不改业务数据）
+    # 管理员 + 运维：到 Jenkins
+    common_btns = [b for code, b in btn_by_code.items() if code not in ADMIN_ONLY_CODES]
+    admin_btns = [b for code, b in btn_by_code.items() if code in ADMIN_ONLY_CODES]
+
     cnt_b = 0
     for r in all_roles:
-        for b in btn_by_code.values():
+        for b in common_btns:
             _, c = RoleMenuButtonPermission.objects.update_or_create(
                 role=r, menu_button=b, defaults={"data_range": 3})
             cnt_b += 1 if c else 0
-    print("[ok] 按钮授权：%d 个角色 × %d 个按钮 → 新增 %d 条"
-          % (len(all_roles), len(btn_by_code), cnt_b))
+    print("[ok] 全员按钮：%d 个角色 × %d 个按钮 → 新增 %d 条"
+          % (len(all_roles), len(common_btns), cnt_b))
+
+    # ★ 「管理员 + 运维」的判据必须与后端 `build_record.sees_all_records()` 同口径：
+    #   超管 / DVAdmin 管理员角色 / 名字含"运维|管理员" / **持有 server:Create|Update|Delete**。
+    #   最后一条正是 `bastion.access.is_asset_admin()` 的判据 —— 若这里漏了它，
+    #   "运维在页面上看不到全部记录"和"按钮却给到了"就会自相矛盾。
+    admin_role_ids = set(Role.objects.filter(admin=True).values_list("id", flat=True))
+    for r in all_roles:
+        if any(h in (r.name or "") for h in ("超级管理员", "管理员", "运维")):
+            admin_role_ids.add(r.id)
+    admin_role_ids.update(
+        RoleMenuButtonPermission.objects.filter(
+            menu_button__value__in=("server:Create", "server:Update", "server:Delete")
+        ).values_list("role_id", flat=True)
+    )
+    for u in Users.objects.filter(is_superuser=True):
+        admin_role_ids.update(u.role.values_list("id", flat=True))
+
+    admin_roles = [r for r in all_roles if r.id in admin_role_ids]
+    if not admin_roles:
+        print("[警告] 没识别到管理员/运维角色 → 「到 Jenkins」按钮一个角色都没授到，请手工勾选")
+    else:
+        print("[ok] 管理员/运维角色：%s" % "、".join(r.name for r in admin_roles))
+
+    cnt_a = 0
+    for r in admin_roles:
+        for b in admin_btns:
+            _, c = RoleMenuButtonPermission.objects.update_or_create(
+                role=r, menu_button=b, defaults={"data_range": 3})
+            cnt_a += 1 if c else 0
+    print("[ok] 管理员按钮（到 Jenkins）：%d 个角色 × %d 个按钮 → 新增 %d 条"
+          % (len(admin_roles), len(admin_btns), cnt_a))
+
+    # ★ 降权必须"显式删"：`update_or_create` 只会补，**永远不会收回**。
+    #   若某普通角色此前被授过「到 Jenkins」（旧版脚本或页面手工勾过），
+    #   留着的话前端按钮照样显示 —— "只给管理员"就成了纸面承诺。
+    revoked = 0
+    for r in all_roles:
+        if r.id in admin_role_ids:
+            continue
+        revoked += RoleMenuButtonPermission.objects.filter(
+            role=r, menu_button__in=admin_btns).delete()[0]
+    if revoked:
+        print("[ok] 收回非管理员角色身上的「到 Jenkins」授权 %d 条" % revoked)
 
     # ---- 5. 回显 ----
     print()
-    print("--- 按钮清单 ---")
+    print("--- 按钮清单（★ = 仅管理员/运维）---")
     if menu is not None:
         for b in MenuButton.objects.filter(menu=menu).order_by('id'):
             roles = RoleMenuButtonPermission.objects.filter(menu_button=b).count()
-            print("  id=%-5s %-10s %-24s %-42s method=%s 已授权角色=%d"
-                  % (b.id, b.name, b.value, b.api, b.method, roles))
+            flag = "★" if b.value in ADMIN_ONLY_CODES else " "
+            print("  %s id=%-5s %-10s %-24s method=%s 已授权角色=%d"
+                  % (flag, b.id, b.name, b.value, b.method, roles))
 
     print()
     print("=" * 70)
