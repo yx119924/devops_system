@@ -217,7 +217,9 @@ def main():
 
     if DRY_RUN:
         print()
-        print("[dry-run] 授权步骤跳过。正式执行口径：菜单 + 3 个按钮 → 全部角色")
+        print("[dry-run] 授权步骤跳过。正式执行口径：")
+        print("           菜单 + 查询/查看/刷新结果 → 全部角色")
+        print("           到 Jenkins                → 仅管理员 / 运维")
         print("=" * 70)
         return
 
@@ -253,21 +255,40 @@ def main():
     #   超管 / DVAdmin 管理员角色 / 名字含"运维|管理员" / **持有 server:Create|Update|Delete**。
     #   最后一条正是 `bastion.access.is_asset_admin()` 的判据 —— 若这里漏了它，
     #   "运维在页面上看不到全部记录"和"按钮却给到了"就会自相矛盾。
-    admin_role_ids = set(Role.objects.filter(admin=True).values_list("id", flat=True))
+    # ★★ 注意：本仓库的 `Role` 模型**没有 `admin` 字段**（与部分 DVAdmin 版本不同）。
+    #   2026-12-08 实测 `Role.objects.filter(admin=True)` 直接 FieldError:
+    #   "Cannot resolve keyword 'admin' into field"。
+    #   ⇒ 一律用「四判据取并集」，任一条命中即算管理员/运维：
+    admin_role_ids = set()
+
+    # ① 超管所在的角色
+    admin_role_ids.update(
+        Role.objects.filter(users__is_superuser=True).values_list("id", flat=True)
+    )
+
+    # ② 角色 key（DVAdmin 约定 admin / ops）
+    for r in all_roles:
+        if (r.key or "").strip().lower() in ("admin", "ops", "superadmin", "operations"):
+            admin_role_ids.add(r.id)
+
+    # ③ 角色名字含关键词
     for r in all_roles:
         if any(h in (r.name or "") for h in ("超级管理员", "管理员", "运维")):
             admin_role_ids.add(r.id)
+
+    # ④ 持有 server:Create/Update/Delete 的角色 —— 这正是 `bastion.access.is_asset_admin()` 的判据
     admin_role_ids.update(
         RoleMenuButtonPermission.objects.filter(
             menu_button__value__in=("server:Create", "server:Update", "server:Delete")
         ).values_list("role_id", flat=True)
     )
-    for u in Users.objects.filter(is_superuser=True):
-        admin_role_ids.update(u.role.values_list("id", flat=True))
 
     admin_roles = [r for r in all_roles if r.id in admin_role_ids]
+    skip_revoke = False
     if not admin_roles:
-        print("[警告] 没识别到管理员/运维角色 → 「到 Jenkins」按钮一个角色都没授到，请手工勾选")
+        print("[警告] 没识别到管理员/运维角色 → 「到 Jenkins」按钮一个角色都没授到")
+        print("       ★ 为避免误删，本次**跳过**收回动作；请到「角色管理」手工勾选后再跑一次")
+        skip_revoke = True
     else:
         print("[ok] 管理员/运维角色：%s" % "、".join(r.name for r in admin_roles))
 
@@ -284,13 +305,14 @@ def main():
     #   若某普通角色此前被授过「到 Jenkins」（旧版脚本或页面手工勾过），
     #   留着的话前端按钮照样显示 —— "只给管理员"就成了纸面承诺。
     revoked = 0
-    for r in all_roles:
-        if r.id in admin_role_ids:
-            continue
-        revoked += RoleMenuButtonPermission.objects.filter(
-            role=r, menu_button__in=admin_btns).delete()[0]
-    if revoked:
-        print("[ok] 收回非管理员角色身上的「到 Jenkins」授权 %d 条" % revoked)
+    if not skip_revoke:
+        for r in all_roles:
+            if r.id in admin_role_ids:
+                continue
+            revoked += RoleMenuButtonPermission.objects.filter(
+                role=r, menu_button__in=admin_btns).delete()[0]
+        if revoked:
+            print("[ok] 收回非管理员角色身上的「到 Jenkins」授权 %d 条" % revoked)
 
     # ---- 5. 回显 ----
     print()
