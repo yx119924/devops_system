@@ -96,7 +96,7 @@ LOGIN_NO_CAPTCHA_AUTH = False       # 正式环境建议保留验证码
 # ************** 龙虾系统（研测运协同）************** #
 # ================================================= #
 # 需求：在 XwOps 侧边栏加一级目录「龙虾系统」，内嵌对方平台的若干页面。
-# 对方是 gin-vue-admin v3，地址 192.168.0.162:18080，支持外部免密登录：
+# 对方是 gin-vue-admin v3，地址 10.88.1.62:18080，支持外部免密登录：
 #   POST /api/base/externalLogin  {username, secretBase64} -> {code:0, data:{token, expiresAt}}
 # 后续请求带 header  X-Token: <JWT>，token 有效期 7 天。
 #
