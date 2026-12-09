@@ -1,5 +1,9 @@
 # gunicorn.conf
 # coding:utf-8
+# ★ 本文件未被任何启动流程引用（Dockerfile CMD 走 docker_start.sh 的 uvicorn）。
+#   实际生效的后端并发配置在 backend/docker_start.sh（--workers 12）。
+#   保留仅为兼容模板，不要照此文件推算并发能力：
+#   UvicornWorker 不读 threads / worker_connections，真正的并发槽位 = workers 数。
 # 启动命令：gunicorn -c gunicorn.py application.asgi:application
 import multiprocessing
 # 并行工作进程数, int，cpu数量*2+1 推荐进程数
