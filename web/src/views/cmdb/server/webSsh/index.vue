@@ -148,6 +148,10 @@ export default defineComponent({
 					const msg = JSON.parse(event.data);
 					if (msg.type === 'stdout') {
 						term?.write(msg.data);
+					} else if (msg.type === 'timeout') {
+						// 后端空闲守卫主动断开（默认 30 分钟无输入且无输出）。
+						// 必须给明确文案，否则用户会以为是平台挂了。
+						term?.writeln('\r\n\x1b[33m' + (msg.message || '空闲超时，已自动断开') + '\x1b[0m');
 					} else if (msg.type === 'error') {
 						term?.writeln('\r\n\x1b[31m连接失败：' + msg.message + '\x1b[0m');
 					}

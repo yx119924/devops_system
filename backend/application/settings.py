@@ -475,3 +475,37 @@ from dvadmin3_celery.settings import *            # celery 异步任务
 #from dvadmin_uniapp.settings import *
 # ...
 # ********** 一键导入插件配置结束 **********
+
+# ================================================= #
+# ********** Web SSH 会话超时与进程外对账  ********** #
+# ================================================= #
+# ★ 必须写在上面 `from dvadmin3_celery.settings import *` 之后：CELERY_BEAT_SCHEDULE
+#   在这里是合并写法，若写在之前会被插件那份整体覆盖，我们这条就静默消失。
+#
+# 空闲超时（秒）。判定口径 = max(最后一次输入, 最后一次输出) 距今超过该值 ——
+# 只判"无输入"会把挂 `tail -f` 看日志的人误杀。
+# 0 = 关闭在线超时（此时只剩下面每 5 分钟的对账兜底）。
+# 非法值回落默认，不让一个手误的环境变量把整个 django 拖到起不来。
+try:
+    BASTION_SSH_IDLE_TIMEOUT = int(os.environ.get('BASTION_SSH_IDLE_TIMEOUT') or 1800)
+except (TypeError, ValueError):
+    BASTION_SSH_IDLE_TIMEOUT = 1800
+
+# ★ beat 的持久化调度文件默认落在当前工作目录（容器里是 /backend，即宿主机挂载目录），
+#   第一次跑 `celery -B` 就会在仓库里多出一个未跟踪的 celerybeat-schedule。
+#   指到 /tmp：容器可写、不挂载、不进版本库。
+CELERY_BEAT_SCHEDULE_FILENAME = '/tmp/celerybeat-schedule'
+
+# 对账：进程外兜底，不依赖任何进程活着。
+# 为什么必须有这一层：Web SSH 的收尾入口只有 consumers.SshConsumer.disconnect()，
+# 而 uvicorn 优雅退出实测只要 5 秒（2026-12-09 15:35:32 → 15:35:37），consumer 里
+# `await asyncio.to_thread(_close_session)` 赶不上事件循环关闭，DB 那笔 status='closed'
+# 就丢了；worker 崩溃 / OOM 同理。调 stop_grace_period 治不了 —— 时间从来够，是路径不通。
+CELERY_BEAT_SCHEDULE = {
+    **(globals().get('CELERY_BEAT_SCHEDULE') or {}),
+    'bastion-sweep-stale-sessions': {
+        'task': 'dvadmin.bastion.tasks.sweep_stale_sessions',
+        'schedule': 300.0,  # 每 5 分钟；与 30 分钟的阈值配合，最坏误差 5 分钟
+        'options': {'expires': 240},  # 积压超过 4 分钟就不再补跑，避免堆积时连环补
+    },
+}

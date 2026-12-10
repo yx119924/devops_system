@@ -78,3 +78,7 @@ web/stats.html
 *.swp
 .DS_Store
 Thumbs.db
+
+# celery beat 持久化调度文件（-B 会在工作目录生成，别入库）
+celerybeat-schedule
+celerybeat-schedule.*

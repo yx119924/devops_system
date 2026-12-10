@@ -19,6 +19,7 @@ from channels.generic.websocket import AsyncWebsocketConsumer
 from application import settings
 from dvadmin.bastion.access import require_access, visible_credential_queryset
 from dvadmin.bastion.models import CommandLog, Credential, SessionRecord, is_dangerous_command
+from dvadmin.bastion.session_guard import is_idle, normalize_timeout, watch_interval
 from dvadmin.cmdb.models import Server
 from dvadmin.system.models import Users
 
@@ -59,9 +60,20 @@ class SshConsumer(AsyncWebsocketConsumer):
         self.input_buffer = ''
         self.start_time = time.time()
         self.cast_path = ''
+        # 空闲守卫的状态：两个时间戳取较大值做"最后活动"（见 session_guard.is_idle）
+        # finished 用来保证 _close_session 只写一次 —— 在线守卫主动 close 后会走
+        # disconnect，disconnect 自己也会收尾，没有这个标志会写两遍。
+        self.last_input = time.monotonic()
+        self.last_output = self.last_input
+        self.finished = False
+        self.idle_timeout = normalize_timeout(getattr(settings, 'BASTION_SSH_IDLE_TIMEOUT', None))
         await asyncio.to_thread(self._init_recording)
 
         self.read_task = asyncio.create_task(self._read_loop())
+        # ★ 空闲守卫：人走了但连接还挂着 = 白占目标机一个 sshd 会话。
+        #   uvicorn 的 ws ping 只探链路存活（浏览器会自动回 pong），判不出"人在不在"。
+        if self.idle_timeout > 0:
+            self.idle_task = asyncio.create_task(self._idle_watch())
 
     def _connect_ssh(self):
         """同步：建立 paramiko SSH 连接"""
@@ -191,24 +203,77 @@ class SshConsumer(AsyncWebsocketConsumer):
         return result
 
     async def _read_loop(self):
-        """后台循环读取 SSH 输出，录像并推给浏览器"""
+        """后台循环读取 SSH 输出，录像并推给浏览器
+
+        ★ 必须能识别"SSH 侧已经断了"：原实现把 `recv` 的所有异常都吞成 `''`，
+        对端关闭（EOF）与"暂时没数据"因此无法区分 —— 断连后这里会以每 10ms
+        一次的频率空转 `to_thread`（每秒 100 次线程调度），而且**永远不会收尾**，
+        会话就永久停在「进行中」。现在靠 alive 标志跳出，并在 finally 里主动
+        close，让 disconnect 走正常收尾。
+        """
         try:
             while True:
-                data = await asyncio.to_thread(self._read_channel)
+                data, alive = await asyncio.to_thread(self._read_channel)
                 if data:
+                    self.last_output = time.monotonic()
                     await asyncio.to_thread(self._append_cast, 'o', data)
                     await self.send(text_data=json.dumps({'type': 'stdout', 'data': data}))
+                elif not alive:
+                    break
                 else:
-                    await asyncio.sleep(0.01)
+                    await asyncio.sleep(0.05)
         except Exception:
             pass
+        finally:
+            # 走到这里只有三种情况：EOF / 读异常 / 协程被取消。
+            # 前两种必须把 ws 关掉，否则浏览器那头一直显示连着的终端。
+            try:
+                await self.close(code=4002)
+            except Exception:
+                pass
 
     def _read_channel(self):
-        """同步：非阻塞读 channel"""
+        """同步：非阻塞读 channel，返回 (数据, 连接是否仍存活)
+
+        不能用 `recv()` 的异常来判断开：`settimeout(0.0)` 下无数据也会抛，
+        和真正的 EOF 混在一起。先用 `recv_ready()` 探，再用空返回判 EOF。
+        """
         try:
-            return self.channel.recv(65535).decode('utf-8', errors='replace')
+            if not self.channel.recv_ready():
+                # 没数据可读时，channel 已关闭才算断开
+                return '', not getattr(self.channel, 'closed', False)
+            data = self.channel.recv(65535)
+            if not data:
+                return '', False
+            return data.decode('utf-8', errors='replace'), True
         except Exception:
-            return ''
+            return '', False
+
+    async def _idle_watch(self):
+        """空闲守卫：无输入且无输出累计超阈值 → 主动断开
+
+        断开顺序有讲究：先推一条 timeout 消息（前端能显示"空闲超时已自动断开"，
+        用户不会以为是平台挂了），再 close；close 会触发 disconnect 完成收尾。
+        """
+        interval = watch_interval(self.idle_timeout)
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                if is_idle(self.last_input, self.last_output, self.idle_timeout, time.monotonic()):
+                    minutes = max(1, int(self.idle_timeout // 60))
+                    try:
+                        await self.send(text_data=json.dumps({
+                            'type': 'timeout',
+                            'message': f'空闲超过 {minutes} 分钟，已自动断开',
+                        }))
+                    except Exception:
+                        pass
+                    await self.close(code=4001)
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
     async def receive(self, text_data=None, bytes_data=None):
         """收到浏览器输入：录像 + 命令提取 + 转发到 SSH"""
@@ -221,6 +286,8 @@ class SshConsumer(AsyncWebsocketConsumer):
         try:
             if msg.get('type') == 'input':
                 data = msg.get('data', '')
+                # 用户一敲键就刷新活动时间（resize 不算"在用"，不刷新）
+                self.last_input = time.monotonic()
                 # 录像（输入事件）
                 await asyncio.to_thread(self._append_cast, 'i', data)
                 # 命令提取
@@ -235,13 +302,20 @@ class SshConsumer(AsyncWebsocketConsumer):
             pass
 
     async def disconnect(self, close_code):
+        # ★ 用 BaseException 而不是 Exception：uvicorn 重启时这个协程会被取消，
+        #   抛的是 CancelledError —— 它继承自 BaseException，`except Exception`
+        #   抓不住，会在收尾前就冒泡出去，DB 里那一笔 status='closed' 就丢了。
+        #   2026-12-09 session id=37 卡在「进行中」一天一夜，就是这么来的。
+        #   （抓得住也不保证写得完，所以进程外还有 tasks.sweep_stale_sessions 兜底）
         if hasattr(self, 'session'):
             try:
                 await asyncio.to_thread(self._close_session)
-            except Exception:
+            except BaseException:
                 pass
         if hasattr(self, 'read_task'):
             self.read_task.cancel()
+        if hasattr(self, 'idle_task'):
+            self.idle_task.cancel()
         if hasattr(self, 'channel'):
             try:
                 self.channel.close()
@@ -254,7 +328,10 @@ class SshConsumer(AsyncWebsocketConsumer):
                 pass
 
     def _close_session(self):
-        """同步：更新会话结束状态"""
+        """同步：更新会话结束状态（幂等 —— 在线守卫 close 与 disconnect 都会调）"""
+        if getattr(self, 'finished', False):
+            return
+        self.finished = True
         self.session.end_time = datetime.now()
         if self.session.start_time:
             self.session.duration = int((self.session.end_time - self.session.start_time).total_seconds())
