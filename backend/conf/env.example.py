@@ -145,6 +145,36 @@ LOBSTER_PORTAL_PORT = os.environ.get("LOBSTER_PORTAL_PORT", "8081")
 #   例：LOBSTER_USER_MAP = {"ye.xiang": "yexiang"}
 LOBSTER_USER_MAP = {}
 
+# ================================================= #
+# 资产管理 → KVM管理（KVM Manager）单点跳转
+# ================================================= #
+# 对方是 FastAPI + Vue3 的 KVM 管理平台，只有一个 admin 账号：
+#   POST /api/auth/login  {username, password} -> {access_token}
+#   前端把 access_token 存 localStorage['kvm_token']，后续请求带 Authorization: Bearer
+#
+# ★★★ KVM_PASSWORD 是 KVM 系统的管理员密码：只能存在服务器 .env 或本文件（已 .gitignore），
+#     严禁写进前端代码、URL、日志、Git 仓库、聊天记录。
+# ★★★ 地址、账号、密码统一从 .env 读取（docker compose 注入的环境变量），代码里不写死。
+#     改值请改 ~/aichem/xwops/.env，然后：
+#       docker compose up -d dvadmin3-django     ← 必须是 up -d，restart 不重读 environment
+# ★ 同源中转（必须）：nginx 8082 端口整站反代 KVM，中转页 /kvm-login 与反代站点同源，
+#   才能写对方要读的 localStorage['kvm_token'] —— 不需要 KVM 系统改任何代码。
+KVM_BASE_URL = os.environ.get("KVM_BASE_URL", "")
+KVM_USERNAME = os.environ.get("KVM_USERNAME", "admin") or "admin"
+KVM_PASSWORD = os.environ.get("KVM_PASSWORD", "")
+
+try:
+    KVM_TIMEOUT = int(os.environ.get("KVM_TIMEOUT") or 8)
+except (TypeError, ValueError):
+    KVM_TIMEOUT = 8
+
+# 登录后落到 KVM 前端哪个 hash 路由（留空默认 "/"，即 /#/ 首页）
+KVM_TARGET_PATH = os.environ.get("KVM_TARGET_PATH", "")
+
+# 同源中转地址：留空 → 自动推导为 http://<当前访问主机名>:<KVM_PORTAL_PORT>
+KVM_PORTAL_BASE = os.environ.get("KVM_PORTAL_BASE", "")
+KVM_PORTAL_PORT = os.environ.get("KVM_PORTAL_PORT", "8082")
+
 
 # ★★ 必须改成实际访问用的主机名/IP，不能留 ["*"] —— `manage.py security_preflight` 会直接拦下。
 #   例：ALLOWED_HOSTS = ["192.168.1.50", "xwops.example.com", "127.0.0.1", "localhost"]

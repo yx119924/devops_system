@@ -33,6 +33,9 @@ services:
       # ★ 龙虾系统同源中转端口：整站反代对方系统，供登录中转页写 localStorage。
       #   必须是独立端口 —— 与 8080 共用会撞 /assets/ 与 /api/ 两套路径。
       - "8081:8081"
+      # ★ KVM 管理系统同源中转端口（同 8081 的道理）：整站反代 192.168.0.163:18000，
+      #   供 /kvm-login 中转页写 localStorage['kvm_token']。需防火墙放行。
+      - "8082:8082"
     environment:
       TZ: Asia/Shanghai
     volumes:
@@ -41,6 +44,8 @@ services:
       - ./docker_env/nginx/my.conf:/etc/nginx/conf.d/my.conf
       # 龙虾系统登录中转页（与反代站点同源，负责写 localStorage['token']）
       - ./docker_env/nginx/lobster-login.html:/usr/share/nginx/html/lobster-login.html:ro
+      # KVM 管理系统登录中转页（与 8082 反代站点同源，写 localStorage['kvm_token']）
+      - ./docker_env/nginx/kvm-login.html:/usr/share/nginx/html/kvm-login.html:ro
       - ./backend/media:/backend/media
     restart: always
     networks:
@@ -76,6 +81,14 @@ services:
       LOBSTER_TARGET_PATH: ${LOBSTER_TARGET_PATH:-}
       LOBSTER_PORTAL_BASE: ${LOBSTER_PORTAL_BASE:-}
       LOBSTER_PORTAL_PORT: ${LOBSTER_PORTAL_PORT:-8081}
+      # KVM 管理系统（资产管理 → KVM管理）—— 同样从 .env 读，改完必须 up -d。
+      KVM_BASE_URL: ${KVM_BASE_URL:-}
+      KVM_USERNAME: ${KVM_USERNAME:-admin}
+      KVM_PASSWORD: ${KVM_PASSWORD:-}
+      KVM_TIMEOUT: ${KVM_TIMEOUT:-8}
+      KVM_TARGET_PATH: ${KVM_TARGET_PATH:-}
+      KVM_PORTAL_BASE: ${KVM_PORTAL_BASE:-}
+      KVM_PORTAL_PORT: ${KVM_PORTAL_PORT:-8082}
     volumes:
       # ★ 业务代码挂载（镜像内不含代码，只有依赖）—— 改 Python 后重启容器即生效
       - ./backend:/backend
