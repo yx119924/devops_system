@@ -84,16 +84,30 @@
       </div>
       <el-empty v-if="searched && !logs.length" description="无匹配日志" :image-size="100" />
       <div v-else class="log-list">
-        <div v-for="(log, i) in logs" :key="i" class="log-item">
-          <span class="log-time">{{ log.timestamp || '-' }}</span>
-          <el-tag :type="levelTag(log.level)" size="small" effect="light">{{ log.level || '-' }}</el-tag>
+        <div
+          v-for="row in rows"
+          :key="row.i"
+          class="log-item"
+          :class="rowLevelClass(row.log.level)"
+        >
+          <span class="log-time">{{ row.log.timestamp || '-' }}</span>
+          <el-tag :type="levelTag(row.log.level)" size="small" effect="light">{{ row.log.level || '-' }}</el-tag>
           <div class="log-body">
-            <div class="log-msg">{{ log.message || '-' }}</div>
-            <div class="log-sub" :title="log.file || ''">
-              <span v-if="log.host">{{ log.host }}</span>
-              <template v-if="log.service"> · {{ log.service }}</template>
-              <template v-if="log.env"> · {{ log.env }}</template>
-              <template v-if="log.file"> · {{ shortFile(log.file) }}</template>
+            <!-- 换行/缩进由 CSS white-space: pre-wrap 保留；超长日志默认折叠，点按钮展开 -->
+            <div
+              class="log-msg"
+              :class="{ 'is-long': row.long, 'is-expanded': expanded.has(row.i) }"
+            >{{ row.log.message || '-' }}</div>
+            <div v-if="row.long" class="log-toggle">
+              <el-button link type="primary" size="small" @click="toggleExpand(row.i)">
+                {{ expanded.has(row.i) ? '收起' : expandLabel(row) }}
+              </el-button>
+            </div>
+            <div class="log-sub" :title="row.log.file || ''">
+              <span v-if="row.log.host">{{ row.log.host }}</span>
+              <template v-if="row.log.service"> · {{ row.log.service }}</template>
+              <template v-if="row.log.env"> · {{ row.log.env }}</template>
+              <template v-if="row.log.file"> · {{ shortFile(row.log.file) }}</template>
             </div>
           </div>
         </div>
@@ -110,7 +124,7 @@
 </template>
 
 <script lang="ts">
-import { defineComponent, onMounted, ref } from 'vue';
+import { computed, defineComponent, onMounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
 import { GetEsList, GetEsIndices, GetEsFacets, SearchLogs } from './api';
 
@@ -148,6 +162,11 @@ export default defineComponent({
     const total = ref(0);
     const totalExact = ref(true);
     const logs = ref<any[]>([]);
+    // 长日志折叠：超过阈值默认只显示 6 行，点「展开全文」看完整内容（2026-12-16）
+    const MAX_COLLAPSE_LINES = 6;
+    const MAX_COLLAPSE_CHARS = 400;
+    // 已展开的行下标（用新 Set 替换触发响应式，避免依赖 reactive(Set) 的变更通知）
+    const expanded = ref<Set<number>>(new Set());
 
     const levels = ['critical', 'error', 'warning', 'info', 'debug'];
     const shortcuts = [
@@ -158,7 +177,43 @@ export default defineComponent({
 
     const levelTag = (lv: string) => {
       const m: any = { critical: 'danger', error: 'danger', warning: 'warning', info: 'info', debug: 'info' };
-      return m[lv] || 'info';
+      // ES 返回的 level 可能是大写（ERROR / WARN），统一小写再匹配
+      return m[String(lv || '').toLowerCase()] || 'info';
+    };
+
+    /** error / critical 整行加淡红底 + 左侧红条，长列表里一眼定位（fatal 是部分索引的原始写法） */
+    const rowLevelClass = (lv: string) => {
+      const v = String(lv || '').toLowerCase();
+      return v === 'error' || v === 'critical' || v === 'fatal' ? 'is-error' : '';
+    };
+
+    /**
+     * 列表渲染用的行视图：一次性算好行数 / 字符数 / 是否超长。
+     * ★ 不要写进模板每次重渲染现算（5000 条 × split 会拖慢展开/收起），
+     *   也不要按行拆成 DOM 节点（5000 条 × 几十行 = 几十万节点，页面会卡死），
+     *   全文只在同一个文本节点里，折叠纯靠 CSS max-height。
+     */
+    const rows = computed(() =>
+      logs.value.map((log: any, i: number) => {
+        const msg = String(log.message || '-');
+        const lines = msg.split(/\r?\n/).length;
+        return {
+          i,
+          log,
+          lines,
+          chars: msg.length,
+          long: lines > MAX_COLLAPSE_LINES || msg.length > MAX_COLLAPSE_CHARS,
+        };
+      }),
+    );
+
+    const expandLabel = (row: any) => `展开全文（共 ${row.lines} 行 / ${row.chars} 字符）`;
+
+    const toggleExpand = (i: number) => {
+      const next = new Set(expanded.value);
+      if (next.has(i)) next.delete(i);
+      else next.add(i);
+      expanded.value = next;
     };
 
     /** 文档数格式化：12.5万 / 1.20亿 */
@@ -258,6 +313,7 @@ export default defineComponent({
     const onSourceChange = async () => {
       searched.value = false;
       logs.value = [];
+      expanded.value = new Set();
       total.value = 0;
       totalExact.value = true;
       activeIndex.value = '';
@@ -301,6 +357,8 @@ export default defineComponent({
         return false;
       }
       const items = res.data?.logs || [];
+      // 全新查询：清空上一批的展开态；「加载更多」追加在尾部，原有下标不变，展开态保留
+      if (!append) expanded.value = new Set();
       logs.value = append ? logs.value.concat(items) : items;
       total.value = res.data?.total ?? 0;
       totalExact.value = res.data?.total_exact !== false;
@@ -360,9 +418,11 @@ export default defineComponent({
     return {
       sources, sourceId, indices, indexPattern, indexLoading, activeIndex,
       timeRange, level, keyword, loading, searched, total, totalExact, logs,
+      rows, expanded,
       hosts, services, hostOptions, serviceOptions, facetLoading, facetNotes,
       loadingMore, hasMore,
-      levels, shortcuts, levelTag, fmtDocs, fmtSize, shortFile, loadIndices, loadFacets, onSourceChange, onIndexChange, doSearch, loadMore,
+      levels, shortcuts, levelTag, rowLevelClass, expandLabel, toggleExpand,
+      fmtDocs, fmtSize, shortFile, loadIndices, loadFacets, onSourceChange, onIndexChange, doSearch, loadMore,
     };
   },
 });
@@ -437,11 +497,16 @@ export default defineComponent({
   display: flex;
   align-items: flex-start;
   gap: 12px;
-  padding: 10px 4px;
+  padding: 10px 10px;
   border-bottom: 1px solid #f5f7fa;
   font-family: monospace;
 }
 .log-item:last-child { border-bottom: none; }
+/* error 级别：左侧红条用 inset shadow，不占布局宽度，行内容不会左右错位 */
+.log-item.is-error {
+  background: #fff8f8;
+  box-shadow: inset 3px 0 0 #f56c6c;
+}
 .log-time {
   font-size: 12px;
   color: #909399;
@@ -453,8 +518,27 @@ export default defineComponent({
 .log-msg {
   font-size: 13px;
   color: #303133;
-  word-break: break-all;
+  /* ★ 保留日志原文的换行 / 缩进 / Tab（HTML 默认会把这些空白全折成一个空格，堆栈就糊成一段） */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
   line-height: 1.5;
+}
+/* 长日志默认折叠到 6 行：底部渐隐表示还有内容，展开后撤掉限制 */
+.log-msg.is-long:not(.is-expanded) {
+  max-height: calc(1.5em * 6);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(180deg, #000 85%, transparent 100%);
+  mask-image: linear-gradient(180deg, #000 85%, transparent 100%);
+}
+.log-toggle {
+  margin-top: 2px;
+  line-height: 1.4;
+}
+.log-toggle .el-button {
+  padding: 0;
+  height: auto;
+  font-size: 12px;
 }
 .log-sub {
   font-size: 12px;
