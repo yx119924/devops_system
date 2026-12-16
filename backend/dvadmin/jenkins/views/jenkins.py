@@ -839,6 +839,15 @@ class JenkinsServerViewSet(CustomModelViewSet):
                                  data=parameters or None, timeout=60, headers=headers)
 
         # 3. 触发构建
+        #    ★ 成功码不止 200/201：
+        #      · 201 = 新建了队列项
+        #      · 303 = 参数相同的请求被 Jenkins **合并**进队列里已存在的队列项
+        #        （Queue.scheduleInternal → ScheduleResult.existing；PR #5615 / JENKINS-66105，
+        #         较新的 Jenkins 都是这个语义）。请求没新建构建，但已有构建**照样会跑**，
+        #        Location 仍指向 /queue/item/N/ —— 当失败报就是假失败，还会诱人再点一次。
+        #      · 200/302 为旧版或特殊配置的兼容兜底
+        OK_CODES = (200, 201, 302, 303)
+
         try:
             code, body, resp = _post(endpoint)
         except Exception as e:
@@ -851,16 +860,6 @@ class JenkinsServerViewSet(CustomModelViewSet):
             except Exception as e:
                 return ErrorResponse(msg=str(e))
 
-        if code in (200, 201):
-            queue_url = resp.headers.get('Location', '')
-            # ★ 构建台账：Jenkins 只认共用账号（Console 永远是 Started by user jenkins），
-            #   真正点按钮的人只存在这张表里。record_build 内部吞掉所有异常，
-            #   记账失败不会把发版带崩。
-            record_build(source, job, parameters=parameters,
-                         user=getattr(request, 'user', None), source_type='page',
-                         queue_url=queue_url, request=request)
-            return DetailResponse(data={'status': 'ok', 'job': job, 'queue_url': queue_url},
-                                  msg=f"已触发构建：{job}")
         # Refresh crumb in the same session so the cookie and crumb stay paired.
         if code == 403 and crumb:
             headers.clear()
@@ -871,13 +870,23 @@ class JenkinsServerViewSet(CustomModelViewSet):
                 code, body, resp = _post(endpoint)
             except Exception as e:
                 return ErrorResponse(msg=str(e))
-            if code in (200, 201):
-                # ★ 403 重试成功也是"触发了构建"，必须同样进台账。
-                #   这一条容易漏：主路径已经记过了，重试分支是另一条出口。
-                record_build(source, job, parameters=parameters,
-                             user=getattr(request, 'user', None), source_type='page',
-                             queue_url=resp.headers.get('Location', ''), request=request)
-                return DetailResponse(data={'status': 'ok', 'job': job}, msg=f"已触发构建：{job}")
+
+        if code in OK_CODES:
+            queue_url = resp.headers.get('Location', '')
+            merged = (code == 303)
+            # ★ 构建台账：Jenkins 只认共用账号（Console 永远是 Started by user jenkins），
+            #   真正点按钮的人只存在这张表里。record_build 内部吞掉所有异常，
+            #   记账失败不会把发版带崩；303 合并请求的 queue_id 与已有记录相同
+            #   → record_build 内部按 queue_id 判重，不会多记一行。
+            record_build(source, job, parameters=parameters,
+                         user=getattr(request, 'user', None), source_type='page',
+                         queue_url=queue_url, request=request)
+            msg = (f"已触发构建：{job}（请求与排队中的构建相同，已被 Jenkins 合并，未重复触发）"
+                   if merged else f"已触发构建：{job}")
+            return DetailResponse(
+                data={'status': 'ok', 'job': job, 'queue_url': queue_url, 'merged': merged},
+                msg=msg,
+            )
         return ErrorResponse(msg=f"触发构建失败 HTTP {code}：{str(body)[:300]}")
 
     # ------------------------------------------------------------

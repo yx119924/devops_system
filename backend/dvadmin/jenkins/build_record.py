@@ -197,6 +197,17 @@ def record_build(source, job, *, parameters=None, user=None, source_type='page',
     返回值：成功的 `JenkinsBuildRecord`，失败返回 None。
     """
     try:
+        # ★ 303 合并请求的 Location 指向**已存在**的队列项：同一 queue_id 只能有一行台账，
+        #   否则「Jenkins 没新建构建，台账却多出一条」—— 看板/记录与实际构建数对不上。
+        qid = parse_queue_id(queue_url)
+        if qid is not None:
+            dup_qs = JenkinsBuildRecord.objects.filter(queue_id=qid)
+            if getattr(source, 'pk', None):
+                dup_qs = dup_qs.filter(server_id=source.pk)
+            exist = dup_qs.first()
+            if exist is not None:
+                logger.info('重复触发已被 Jenkins 合并（queue_id=%s），沿用已有台账记录', qid)
+                return exist
         rec = JenkinsBuildRecord.objects.create(
             server=source if getattr(source, 'pk', None) else None,
             server_name=((getattr(source, 'name', '') or '')[:64]),

@@ -697,18 +697,20 @@ def _jenkins_trigger(session, base, jpath, auth, parameters):
 
     endpoint = 'buildWithParameters' if parameters else 'build'
     resp = _post(endpoint)
-    if resp.status_code in (200, 201, 302):
+    # ★ 303 = 参数相同的请求被 Jenkins 合并进队列里已存在的队列项（PR #5615），
+    #   构建照样会跑，不算失败；与 jenkins/views/jenkins.py::build 的 OK_CODES 保持一致。
+    if resp.status_code in (200, 201, 302, 303):
         return True, '', (resp.headers.get('Location') or '')
     if resp.status_code == 400 and endpoint == 'build':
         resp = _post('buildWithParameters')
-        if resp.status_code in (200, 201, 302):
+        if resp.status_code in (200, 201, 302, 303):
             return True, '', (resp.headers.get('Location') or '')
     if resp.status_code == 403:
         # crumb 过期：重取一次再试
         crumb = _jenkins_crumb(session, base, auth)
         headers = {crumb[0]: crumb[1]} if crumb else {}
         resp = _post(endpoint)
-        if resp.status_code in (200, 201, 302):
+        if resp.status_code in (200, 201, 302, 303):
             return True, '', (resp.headers.get('Location') or '')
     return False, 'HTTP %s' % resp.status_code, ''
 

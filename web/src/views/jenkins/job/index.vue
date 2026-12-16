@@ -243,7 +243,16 @@ export default defineComponent({
 				ElMessage.error(res.msg || '触发构建失败');
 				return false;
 			} catch (e: any) {
-				ElMessage.error(e?.message || '触发构建异常');
+				// 业务错误（HTTP 200 + code!=2000）：响应拦截器已 notifyError 弹过一次，
+				// 这里不再重复弹第二个 toast（之前一次 303 会弹两条，像失败了两次）。
+				if (e && typeof e?.message !== 'string' && e?.msg) return false;
+				const msg = String(e?.message || '');
+				if (msg.includes('timeout')) {
+					// 前端超时 ≠ 没触发：后端可能仍在等 Jenkins。先让用户去核对，别再点一次。
+					ElMessage.warning('触发请求超时，结果未知：请先到「构建记录」/日志确认是否已触发，勿直接重复点击');
+				} else {
+					ElMessage.error(msg || '触发构建异常');
+				}
 				return false;
 			} finally {
 				building.value = false;

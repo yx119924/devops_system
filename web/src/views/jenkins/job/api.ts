@@ -18,7 +18,16 @@ export function GetJobs(serverId: number, refresh = false) {
 }
 
 export function Build(serverId: number, job: string, parameters: any) {
-	return request({ url: `/jenkins/server/${serverId}/build/`, method: 'post', data: { job, parameters } });
+	// ★ 必须显式给 timeout：全局默认只有 5000ms，而后端向 Jenkins 发请求的超时是 60s。
+	//   前端 5s 先剪断 → 页面提示超时/异常，后端却仍在跑并成功触发构建；用户以为没点上
+	//   往往会再点一次 → Jenkins 实际跑两次（2026-12-16 实测）。给 70s，让后端的结论
+	//   （成功 / 303 合并 / 真失败）先于前端超时到达。
+	return request({
+		url: `/jenkins/server/${serverId}/build/`,
+		method: 'post',
+		data: { job, parameters },
+		timeout: 70000,
+	});
 }
 
 /** 取 Job 的参数定义与候选值（前端动态表单的数据源）
