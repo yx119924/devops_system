@@ -504,6 +504,11 @@ CELERY_BEAT_SCHEDULE_FILENAME = '/tmp/celerybeat-schedule'
 # 就丢了；worker 崩溃 / OOM 同理。调 stop_grace_period 治不了 —— 时间从来够，是路径不通。
 CELERY_BEAT_SCHEDULE = {
     **(globals().get('CELERY_BEAT_SCHEDULE') or {}),
+    'log-expire-exports': {
+        'task': 'dvadmin.log.tasks.expire_exports',
+        'schedule': 900.0,
+        'options': {'expires': 840},
+    },
     'bastion-sweep-stale-sessions': {
         'task': 'dvadmin.bastion.tasks.sweep_stale_sessions',
         'schedule': 300.0,  # 每 5 分钟；与 30 分钟的阈值配合，最坏误差 5 分钟

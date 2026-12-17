@@ -1,3 +1,5 @@
+import { Session } from '/@/utils/storage';
+import { getBaseURL } from '/@/utils/baseUrl';
 import { request } from '/@/utils/service';
 
 /**
@@ -42,4 +44,63 @@ export function SearchLogs(id: number, params: any) {
  */
 export function GetEsFacets(id: number, index: string) {
 	return request({ url: `/log/es/${id}/facets/`, method: 'get', params: { index }, timeout: ES_QUERY_TIMEOUT });
+}
+
+export interface SearchCriteria {
+  source: number;
+  index: string;
+  keyword: string;
+  mode: string;
+  level: string;
+  from: string;
+  to: string;
+  hosts: string[];
+  services: string[];
+}
+
+export interface ExportJob {
+  id: string;
+  state: 'queued' | 'running' | 'ready' | 'failed';
+  total: number | null;
+  done: number;
+  filename: string;
+  size: number;
+  error: string;
+  updated: number;
+}
+
+export async function logExport(source: number, data: Record<string, unknown>) {
+  const res: any = await request({ url: `/log/es/${source}/export/`, method: 'post', data, timeout: ES_QUERY_TIMEOUT });
+  if (res.code !== 2000) throw new Error(res.msg || '操作失败');
+  return res.data;
+}
+
+export async function saveExport(source: number, job: ExportJob) {
+  const picker = (window as any).showSaveFilePicker;
+  const handle = picker && await picker.call(window, { suggestedName: job.filename });
+  const response = await fetch(getBaseURL(`/log/es/${source}/export/`), {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'JWT ' + Session.get('token') },
+    body: JSON.stringify({ action: 'download', id: job.id }),
+  });
+  if (!response.ok || !response.body || !response.headers.get('content-type')?.includes('application/octet-stream')) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.msg || '下载失败，请检查登录状态或重新导出');
+  }
+  if (handle) {
+    const out = await handle.createWritable();
+    let bytes = 0;
+    const check = new TransformStream({
+      transform(chunk, controller) { bytes += chunk.byteLength; controller.enqueue(chunk); },
+      flush() { if (bytes !== job.size) throw new Error('文件传输不完整'); },
+    });
+    await response.body.pipeThrough(check).pipeTo(out);
+  } else {
+    const blob = await response.blob();
+    if (blob.size !== job.size) throw new Error('文件传输不完整');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = job.filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  }
 }

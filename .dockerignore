@@ -36,3 +36,5 @@ backend/static/**/*.gz
 **/.idea
 **/.vscode
 **/.DS_Store
+
+backend/.log-exports

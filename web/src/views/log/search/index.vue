@@ -78,8 +78,13 @@
         @keyup.enter="doSearch"
       />
       <el-button type="primary" :loading="loading" @click="doSearch">查询</el-button>
+      <el-button v-auth="'logSearch:Export'" type="primary" plain :disabled="!searched || !logs.length || loading || appliedSearch.source !== sourceId"
+        @click="exportDialog?.open(appliedSearch, total, totalExact)">下载日志</el-button>
+      <el-button v-auth="'logSearch:Export'" link type="primary" :disabled="!sourceId"
+        @click="exportDialog?.history(sourceId)">下载记录</el-button>
     </div>
 
+    <LogExportDialog ref="exportDialog" :sources="sources" />
     <!-- 筛选项获取失败 / 字段类型不对时的提示（不阻断查询） -->
     <div v-if="facetNotes.length" class="facet-note">⚠ {{ facetNotes.join('；') }}</div>
 
@@ -147,20 +152,14 @@ import { computed, defineComponent, onMounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
 import { GetEsList, GetEsIndices, GetEsFacets, SearchLogs } from './api';
 
-interface SearchCriteria {
-  index: string;
-  keyword: string;
-  mode: string;
-  level: string;
-  from: string;
-  to: string;
-  hosts: string[];
-  services: string[];
-}
+import LogExportDialog from './LogExportDialog.vue';
+import type { SearchCriteria } from './api';
 
 export default defineComponent({
   name: 'logSearch',
+  components: { LogExportDialog },
   setup() {
+    const exportDialog = ref<InstanceType<typeof LogExportDialog>>();
     const sources = ref<any[]>([]);
     const sourceId = ref<number | null>(null);
     const indices = ref<any[]>([]);
@@ -172,6 +171,7 @@ export default defineComponent({
     const keyword = ref('');
     const searchMode = ref('phrase');
     const appliedSearch = ref<SearchCriteria>({
+      source: 0,
       index: '',
       keyword: '',
       mode: 'phrase',
@@ -414,7 +414,8 @@ export default defineComponent({
       // 只在有选择时才带该条件：传空数组会让后端生成空 terms（等于「匹配不到任何东西」）
       if (criteria.hosts.length) params.hosts = criteria.hosts;
       if (criteria.services.length) params.services = criteria.services;
-      const res: any = await SearchLogs(sourceId.value, params);
+      const res: any = await SearchLogs(criteria.source, params);
+      if (sourceId.value !== criteria.source) return false;
       if (res?.code !== 2000) {
         ElMessage.error(res?.msg || (append ? '加载更多失败' : '查询失败'));
         return false;
@@ -442,6 +443,7 @@ export default defineComponent({
       }
       loading.value = true;
       const criteria: SearchCriteria = {
+        source: sourceId.value,
         index: indexPattern.value,
         keyword: keyword.value.trim(),
         mode: searchMode.value,
@@ -492,7 +494,7 @@ export default defineComponent({
     });
 
     return {
-      sources, sourceId, indices, indexPattern, indexLoading, activeIndex,
+      exportDialog, sources, sourceId, indices, indexPattern, indexLoading, activeIndex,
       timeRange, level, keyword, searchMode, appliedSearch, searchModeLabel, loading, searched, total, totalExact, logs,
       rows, expanded,
       hosts, services, hostOptions, serviceOptions, facetLoading, facetNotes,

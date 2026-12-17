@@ -359,6 +359,99 @@ class ElasticsearchSourceSerializer(CustomModelSerializer):
         extra_kwargs = {"password": {"write_only": True}}
 
 
+def _search_spec(source, body):
+    """页面和导出共用索引、时区、关键字模式及所有过滤条件。"""
+    raw_index = (body.get('index') or '').strip()
+    if raw_index and not _safe_index(raw_index):
+        raise ValueError(f"索引模式不合法：{raw_index}")
+
+    keyword = (body.get('keyword') or '').strip()
+    search_mode = (body.get('search_mode') or 'phrase').strip().lower()
+    if search_mode not in _SEARCH_MODES:
+        raise ValueError("关键字检索模式不合法")
+    level = (body.get('level') or '').strip()
+    # ★ 必须归一化：前端 el-date-picker 的 value-format 是「空格」分隔，
+    #   而 ES 的 @timestamp 只认 ISO 8601 的「T」分隔 —— 不转就是 HTTP 400（见 _norm_ts）
+    from_ts = _norm_ts(body.get('from'))
+    to_ts = _norm_ts(body.get('to'))
+    # 构建 ES DSL（字段名按常见约定：@timestamp / level）
+    must = []
+    if keyword:
+        must.append(_keyword_query(keyword, search_mode))
+    filters = []
+    if from_ts or to_ts:
+        rng = {}
+        if from_ts:
+            rng['gte'] = from_ts
+        if to_ts:
+            rng['lte'] = to_ts
+        filters.append({"range": {"@timestamp": rng}})
+    if level:
+        lv = level.strip().lower()
+        # 有的索引有独立 level 字段，有的（filebeat 原样采集）级别只在正文里，
+        # 这里用 should 同时兜住两种情况，minimum_should_match=1 命中任一即可
+        should = [
+            {"term": {"level": lv}},
+            {"term": {"log_level": lv}},
+            {"term": {"severity": lv}},
+        ]
+        for token in _LEVEL_SEARCH_ALIAS.get(lv, (lv.upper(),)):
+            should.append({"match_phrase": {"message": token}})
+        filters.append({"bool": {"should": should, "minimum_should_match": 1}})
+
+    # ★ 主机 / 服务筛选（2026-11-05 新增）
+    #   字段名口径必须与采集侧严格一致：
+    #     server_ip     —— 平台下发片段时逐台注入（collector.py:721-727 的 add_fields）
+    #     service_name  —— 任务的「附加字段」写入
+    #   ★ 绝不能写成 service：那是 ECS 的 object 字段，采集侧填标量会被 ES 拒收，
+    #     这里查它只会命中 service.name 之类的子路径，恒为 0 条。
+    #   ★ 两个字段都要求是 keyword（索引模板里声明）。若被动态映射成 text，
+    #     terms 查询不会报错、只会返回 0 条 —— 用 facets 接口能看出这个差异。
+    hosts = _as_list(body.get('hosts'))
+    services = _as_list(body.get('services'))
+    if hosts:
+        filters.append({"terms": {"server_ip": hosts}})
+    if services:
+        filters.append({"terms": {"service_name": services}})
+
+    dsl = {"query": {"bool": {}}}
+    if must:
+        dsl["query"]["bool"]["must"] = must
+    if filters:
+        dsl["query"]["bool"]["filter"] = filters
+
+    base = (source.url or '').strip().rstrip('/')
+    if not base:
+        raise ValueError("数据源地址为空")
+    index = _safe_index(raw_index) or (source.index_pattern or '').strip().strip('/')
+    if not index:
+        raise ValueError("索引模式为空，请在数据源或检索页指定")
+    return base, index, dsl["query"], (level, search_mode, from_ts, to_ts)
+
+
+def _log_row(h):
+    src = h.get('_source') or {}
+    message = str(_pick(src, ('message', 'msg', 'log_message')) or '')
+    # 统一补充 _id / _index 便于定位
+    return {
+        "id": h.get('_id'),
+        "index": h.get('_index'),
+        # ★ 统一转成项目时区再返回（ES 给的是 UTC，直接用会少 8 小时）
+        "timestamp": _fmt_ts(_pick(src, ('@timestamp', 'timestamp', 'time'))),
+        # 没有独立 level 字段的索引（如 filebeat 原样采集），从正文里提取
+        "level": _pick(src, ('level', 'log_level', 'severity')) or _extract_level(message),
+        "message": message,
+        "host": _pick(src, ('host', 'hostname', 'server_ip', 'ip'),
+                      ('host.name', 'agent.hostname')) or '',
+        "service": _pick(src, ('service', 'app', 'service_name', 'container_name'),
+                         ('dissect.service_name', 'container.name',
+                          'kubernetes.container.name')) or '',
+        "env": _pick(src, ('env_name', 'env', 'environment')) or '',
+        "file": _dig(src, 'log.file.path') or '',
+        "_source": src,
+    }
+
+
 class ElasticsearchSourceViewSet(CustomModelViewSet):
     """ES 日志数据源"""
     queryset = ElasticsearchSource.objects.all()
@@ -462,6 +555,11 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
             msg="获取成功",
         )
 
+    @action(methods=['POST'], detail=True, url_path='export')
+    def export_logs(self, request, pk=None):
+        from dvadmin.log.export import handle_export
+        return handle_export(request, self.get_object())
+
     @action(methods=['POST'], detail=True, url_path='search')
     def search(self, request, pk=None):
         """日志检索：body {index, keyword, level, hosts, services, from, to, size, from_offset}
@@ -471,19 +569,10 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
         source = self.get_object()
         body = request.data or {}
 
-        raw_index = (body.get('index') or '').strip()
-        if raw_index and not _safe_index(raw_index):
-            return ErrorResponse(msg=f"索引模式不合法：{raw_index}")
-
-        keyword = (body.get('keyword') or '').strip()
-        search_mode = (body.get('search_mode') or 'phrase').strip().lower()
-        if search_mode not in _SEARCH_MODES:
-            return ErrorResponse(msg="关键字检索模式不合法")
-        level = (body.get('level') or '').strip()
-        # ★ 必须归一化：前端 el-date-picker 的 value-format 是「空格」分隔，
-        #   而 ES 的 @timestamp 只认 ISO 8601 的「T」分隔 —— 不转就是 HTTP 400（见 _norm_ts）
-        from_ts = _norm_ts(body.get('from'))
-        to_ts = _norm_ts(body.get('to'))
+        try:
+            base, index, query, (level, search_mode, from_ts, to_ts) = _search_spec(source, body)
+        except ValueError as exc:
+            return ErrorResponse(msg=str(exc))
         try:
             # ★ 单页上限（2026-11-30 由 200 放宽到 5000）：
             #   前端首次查询取 INITIAL_SIZE=5000，之后「加载更多」每次 1000。
@@ -496,46 +585,6 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
             offset = max(0, int(body.get('from_offset', 0)))
         except (TypeError, ValueError):
             offset = 0
-
-        # 构建 ES DSL（字段名按常见约定：@timestamp / level）
-        must = []
-        if keyword:
-            must.append(_keyword_query(keyword, search_mode))
-        filters = []
-        if from_ts or to_ts:
-            rng = {}
-            if from_ts:
-                rng['gte'] = from_ts
-            if to_ts:
-                rng['lte'] = to_ts
-            filters.append({"range": {"@timestamp": rng}})
-        if level:
-            lv = level.strip().lower()
-            # 有的索引有独立 level 字段，有的（filebeat 原样采集）级别只在正文里，
-            # 这里用 should 同时兜住两种情况，minimum_should_match=1 命中任一即可
-            should = [
-                {"term": {"level": lv}},
-                {"term": {"log_level": lv}},
-                {"term": {"severity": lv}},
-            ]
-            for token in _LEVEL_SEARCH_ALIAS.get(lv, (lv.upper(),)):
-                should.append({"match_phrase": {"message": token}})
-            filters.append({"bool": {"should": should, "minimum_should_match": 1}})
-
-        # ★ 主机 / 服务筛选（2026-11-05 新增）
-        #   字段名口径必须与采集侧严格一致：
-        #     server_ip     —— 平台下发片段时逐台注入（collector.py:721-727 的 add_fields）
-        #     service_name  —— 任务的「附加字段」写入
-        #   ★ 绝不能写成 service：那是 ECS 的 object 字段，采集侧填标量会被 ES 拒收，
-        #     这里查它只会命中 service.name 之类的子路径，恒为 0 条。
-        #   ★ 两个字段都要求是 keyword（索引模板里声明）。若被动态映射成 text，
-        #     terms 查询不会报错、只会返回 0 条 —— 用 facets 接口能看出这个差异。
-        hosts = _as_list(body.get('hosts'))
-        services = _as_list(body.get('services'))
-        if hosts:
-            filters.append({"terms": {"server_ip": hosts}})
-        if services:
-            filters.append({"terms": {"service_name": services}})
 
         # ★★ 排序必须**唯一**，否则 from/size 翻页会重复或漏（2026-11-30 加「加载更多」时补）：
         #   只按 @timestamp 排时，同一毫秒的多条日志先后由 ES 内部决定；
@@ -553,19 +602,8 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
                 {"@timestamp": {"order": "desc"}},
                 {"log.offset": {"order": "desc", "missing": "_last"}},
             ],
-            "query": {"bool": {}},
+            "query": query,
         }
-        if must:
-            dsl["query"]["bool"]["must"] = must
-        if filters:
-            dsl["query"]["bool"]["filter"] = filters
-
-        base = (source.url or '').strip().rstrip('/')
-        if not base:
-            return ErrorResponse(msg="数据源地址为空")
-        index = _safe_index(raw_index) or (source.index_pattern or '').strip().strip('/')
-        if not index:
-            return ErrorResponse(msg="索引模式为空，请在数据源或检索页指定")
         url = f"{base}/{index}/_search"
         # ★ 计时埋点（2026-10-09 加）：
         #   排「大索引检索 5s 超时」时得到一个反常事实 —— 在同一台 ES 上直连复刻该 DSL
@@ -617,28 +655,7 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
             total = total_raw or 0
             total_exact = True
 
-        logs = []
-        for h in hits:
-            src = h.get('_source') or {}
-            message = str(_pick(src, ('message', 'msg', 'log_message')) or '')
-            # 统一补充 _id / _index 便于定位
-            logs.append({
-                "id": h.get('_id'),
-                "index": h.get('_index'),
-                # ★ 统一转成项目时区再返回（ES 给的是 UTC，直接用会少 8 小时）
-                "timestamp": _fmt_ts(_pick(src, ('@timestamp', 'timestamp', 'time'))),
-                # 没有独立 level 字段的索引（如 filebeat 原样采集），从正文里提取
-                "level": _pick(src, ('level', 'log_level', 'severity')) or _extract_level(message),
-                "message": message,
-                "host": _pick(src, ('host', 'hostname', 'server_ip', 'ip'),
-                              ('host.name', 'agent.hostname')) or '',
-                "service": _pick(src, ('service', 'app', 'service_name', 'container_name'),
-                                 ('dissect.service_name', 'container.name',
-                                  'kubernetes.container.name')) or '',
-                "env": _pick(src, ('env_name', 'env', 'environment')) or '',
-                "file": _dig(src, 'log.file.path') or '',
-                "_source": src,
-            })
+        logs = [_log_row(h) for h in hits]
 
         return DetailResponse(
             data={"total": total, "total_exact": total_exact, "logs": logs, "index": index},
