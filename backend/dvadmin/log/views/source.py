@@ -49,6 +49,27 @@ TOTAL_HIT_CAP = 100000
 # 「加载更多」每次 1000。★ 不要去掉这个上限：一次返回几万条 _source 会把
 # 后端序列化、网络传输、浏览器 JSON 解析三处同时拖慢，表现为「查询转圈很久然后无响应」。
 MAX_PAGE_SIZE = 5000
+_MESSAGE_FIELDS = ('message', 'msg', 'log_message')
+_SEARCH_MODES = ('phrase', 'fulltext', 'advanced')
+
+
+def _keyword_query(keyword, mode):
+    """普通模式只搜索日志正文字段；高级模式保留 ES query_string 语法。"""
+    if mode == 'advanced':
+        return {'query_string': {'query': keyword, 'default_field': 'message'}}
+
+    clauses = []
+    for field in _MESSAGE_FIELDS:
+        query_options = {'query': keyword, '_name': field}
+        if mode == 'phrase':
+            clauses.append({
+                'match_phrase': {field: {**query_options, 'slop': 0}},
+            })
+        else:
+            clauses.append({
+                'match': {field: {**query_options, 'operator': 'or'}},
+            })
+    return {'bool': {'should': clauses, 'minimum_should_match': 1}}
 
 
 def _to_int(value):
@@ -455,6 +476,9 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
             return ErrorResponse(msg=f"索引模式不合法：{raw_index}")
 
         keyword = (body.get('keyword') or '').strip()
+        search_mode = (body.get('search_mode') or 'phrase').strip().lower()
+        if search_mode not in _SEARCH_MODES:
+            return ErrorResponse(msg="关键字检索模式不合法")
         level = (body.get('level') or '').strip()
         # ★ 必须归一化：前端 el-date-picker 的 value-format 是「空格」分隔，
         #   而 ES 的 @timestamp 只认 ISO 8601 的「T」分隔 —— 不转就是 HTTP 400（见 _norm_ts）
@@ -476,7 +500,7 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
         # 构建 ES DSL（字段名按常见约定：@timestamp / level）
         must = []
         if keyword:
-            must.append({"query_string": {"query": keyword}})
+            must.append(_keyword_query(keyword, search_mode))
         filters = []
         if from_ts or to_ts:
             rng = {}
@@ -566,9 +590,9 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
                            source.id, index, (time.monotonic() - _t0) * 1000, e)
             return ErrorResponse(msg=f"ES 请求异常：{e}")
 
-        logger.info("[log.search] source=%s index=%s level=%s size=%s offset=%s range=%s..%s "
+        logger.info("[log.search] source=%s index=%s level=%s search_mode=%s size=%s offset=%s range=%s..%s "
                     "-> es=%.0fms http=%s bytes=%d",
-                    source.id, index, level or '-', size, offset, from_ts or '-', to_ts or '-',
+                    source.id, index, level or '-', search_mode, size, offset, from_ts or '-', to_ts or '-',
                     (time.monotonic() - _t0) * 1000, resp.status_code, len(resp.content))
 
         if resp.status_code == 404:
