@@ -20,10 +20,17 @@ docker_env/mysql/logs
 backend/media
 logs
 
-# 本地镜像包（>700MB，绝不能进构建上下文）
-docker/*.tar
-docker/*.tar.gz
-docker/*.tgz
+# 本地配置、离线镜像及独立文档站
+.env
+.env.*
+backend/conf/env.py
+docker-compose.override.yml
+web/.env.local
+web/.env.*.local
+docker
+docker_env/apidocs
+backend/static/**/*.map
+backend/static/**/*.gz
 
 # 编辑器
 **/.idea
