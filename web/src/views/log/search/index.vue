@@ -65,7 +65,18 @@
       <el-select v-model="level" placeholder="级别" clearable style="width: 120px">
         <el-option v-for="l in levels" :key="l" :label="l" :value="l" />
       </el-select>
-      <el-input v-model="keyword" placeholder="关键字（全文检索）" clearable style="width: 240px" @keyup.enter="doSearch" />
+      <el-select v-model="searchMode" style="width: 148px" aria-label="关键字检索模式">
+        <el-option label="短语匹配" value="phrase" />
+        <el-option label="全文检索" value="fulltext" />
+        <el-option label="高级检索" value="advanced" />
+      </el-select>
+      <el-input
+        v-model="keyword"
+        :placeholder="searchMode === 'advanced' ? 'ES 查询语法' : '关键字（仅检索正文）'"
+        clearable
+        style="width: 240px"
+        @keyup.enter="doSearch"
+      />
       <el-button type="primary" :loading="loading" @click="doSearch">查询</el-button>
     </div>
 
@@ -77,6 +88,9 @@
       <div class="log-meta">
         <template v-if="searched">
           <span>已显示 {{ logs.length }} 条 / 共 {{ totalExact ? total : '≥ ' + total }} 条</span>
+          <span v-if="appliedSearch.keyword" class="search-meta">
+            · {{ searchModeLabel(appliedSearch.mode) }}：<code>{{ appliedSearch.keyword }}</code>
+          </span>
           <span v-if="!totalExact" class="cap-tip">已达 ES 统计上限，实际更多（缩小时间范围可看准）</span>
           <span v-if="activeIndex"> · 索引 <code>{{ activeIndex }}</code></span>
         </template>
@@ -97,7 +111,12 @@
             <div
               class="log-msg"
               :class="{ 'is-long': row.long, 'is-expanded': expanded.has(row.i) }"
-            >{{ row.log.message || '-' }}</div>
+            >
+              <template v-for="(part, partIndex) in row.parts" :key="partIndex">
+                <mark v-if="part.hit" class="log-highlight">{{ part.text }}</mark>
+                <template v-else>{{ part.text }}</template>
+              </template>
+            </div>
             <div v-if="row.long" class="log-toggle">
               <el-button link type="primary" size="small" @click="toggleExpand(row.i)">
                 {{ expanded.has(row.i) ? '收起' : expandLabel(row) }}
@@ -128,6 +147,17 @@ import { computed, defineComponent, onMounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
 import { GetEsList, GetEsIndices, GetEsFacets, SearchLogs } from './api';
 
+interface SearchCriteria {
+  index: string;
+  keyword: string;
+  mode: string;
+  level: string;
+  from: string;
+  to: string;
+  hosts: string[];
+  services: string[];
+}
+
 export default defineComponent({
   name: 'logSearch',
   setup() {
@@ -140,6 +170,17 @@ export default defineComponent({
     const timeRange = ref<[string, string] | null>(null);
     const level = ref('');
     const keyword = ref('');
+    const searchMode = ref('phrase');
+    const appliedSearch = ref<SearchCriteria>({
+      index: '',
+      keyword: '',
+      mode: 'phrase',
+      level: '',
+      from: '',
+      to: '',
+      hosts: [],
+      services: [],
+    });
     // 主机 / 服务筛选（值取自 ES 聚合，见 loadFacets）
     const hosts = ref<string[]>([]);
     const services = ref<string[]>([]);
@@ -203,9 +244,32 @@ export default defineComponent({
           lines,
           chars: msg.length,
           long: lines > MAX_COLLAPSE_LINES || msg.length > MAX_COLLAPSE_CHARS,
+          parts: highlightParts(msg, appliedSearch.value.keyword),
         };
       }),
     );
+
+    /** 以纯文本片段渲染命中内容，不通过 v-html 注入日志里的 HTML。 */
+    const highlightParts = (text: string, term: string) => {
+      if (!term) return [{ text, hit: false }];
+      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const matcher = new RegExp(escaped, 'gi');
+      const parts = [];
+      let cursor = 0;
+      let match = matcher.exec(text);
+      while (match) {
+        const at = match.index;
+        if (at > cursor) parts.push({ text: text.slice(cursor, at), hit: false });
+        parts.push({ text: match[0], hit: true });
+        cursor = matcher.lastIndex;
+        match = matcher.exec(text);
+      }
+      if (cursor < text.length) parts.push({ text: text.slice(cursor), hit: false });
+      return parts.length ? parts : [{ text, hit: false }];
+    };
+
+    const searchModeLabel = (mode: string) =>
+      ({ phrase: '短语匹配', fulltext: '全文检索', advanced: '高级检索' } as Record<string, string>)[mode] || '短语匹配';
 
     const expandLabel = (row: any) => `展开全文（共 ${row.lines} 行 / ${row.chars} 字符）`;
 
@@ -335,22 +399,21 @@ export default defineComponent({
      * ★ from_offset 直接用 `logs.value.length`，**不要**另外维护一个 offset 计数器：
      *   两个数一旦不同步（比如某次请求中途失败），就会出现跳页或重复 —— 而且不报错。
      */
-    const fetchLogs = async (append: boolean) => {
+    const fetchLogs = async (append: boolean, criteria: SearchCriteria) => {
       const pageSize = append ? MORE_SIZE : INITIAL_SIZE;
       const params: any = {
-        index: indexPattern.value,
-        keyword: keyword.value,
-        level: level.value,
+        index: criteria.index,
+        keyword: criteria.keyword,
+        search_mode: criteria.mode,
+        level: criteria.level,
         size: pageSize,
         from_offset: append ? logs.value.length : 0,
       };
-      if (timeRange.value && timeRange.value.length === 2) {
-        params.from = timeRange.value[0];
-        params.to = timeRange.value[1];
-      }
+      if (criteria.from) params.from = criteria.from;
+      if (criteria.to) params.to = criteria.to;
       // 只在有选择时才带该条件：传空数组会让后端生成空 terms（等于「匹配不到任何东西」）
-      if (hosts.value.length) params.hosts = hosts.value;
-      if (services.value.length) params.services = services.value;
+      if (criteria.hosts.length) params.hosts = criteria.hosts;
+      if (criteria.services.length) params.services = criteria.services;
       const res: any = await SearchLogs(sourceId.value, params);
       if (res?.code !== 2000) {
         ElMessage.error(res?.msg || (append ? '加载更多失败' : '查询失败'));
@@ -362,7 +425,7 @@ export default defineComponent({
       logs.value = append ? logs.value.concat(items) : items;
       total.value = res.data?.total ?? 0;
       totalExact.value = res.data?.total_exact !== false;
-      activeIndex.value = res.data?.index || indexPattern.value;
+      activeIndex.value = res.data?.index || criteria.index;
       // 还能不能再翻：这一批取满了，且没撞上 ES 的 1 万条翻页上限
       hasMore.value = items.length === pageSize && logs.value.length < ES_MAX_WINDOW;
       return true;
@@ -378,8 +441,21 @@ export default defineComponent({
         return;
       }
       loading.value = true;
+      const criteria: SearchCriteria = {
+        index: indexPattern.value,
+        keyword: keyword.value.trim(),
+        mode: searchMode.value,
+        level: level.value,
+        from: timeRange.value?.[0] || '',
+        to: timeRange.value?.[1] || '',
+        hosts: [...hosts.value],
+        services: [...services.value],
+      };
       try {
-        if (await fetchLogs(false)) searched.value = true;
+        if (await fetchLogs(false, criteria)) {
+          appliedSearch.value = criteria;
+          searched.value = true;
+        }
       } catch (e) {
         ElMessage.error('查询异常');
       } finally {
@@ -391,7 +467,7 @@ export default defineComponent({
       if (loadingMore.value || !hasMore.value) return;
       loadingMore.value = true;
       try {
-        await fetchLogs(true);
+        await fetchLogs(true, appliedSearch.value);
       } catch (e) {
         ElMessage.error('加载更多异常');
       } finally {
@@ -417,7 +493,7 @@ export default defineComponent({
 
     return {
       sources, sourceId, indices, indexPattern, indexLoading, activeIndex,
-      timeRange, level, keyword, loading, searched, total, totalExact, logs,
+      timeRange, level, keyword, searchMode, appliedSearch, searchModeLabel, loading, searched, total, totalExact, logs,
       rows, expanded,
       hosts, services, hostOptions, serviceOptions, facetLoading, facetNotes,
       loadingMore, hasMore,
@@ -480,6 +556,15 @@ export default defineComponent({
   margin-left: 6px;
   font-size: 12px;
 }
+.search-meta {
+  margin-left: 4px;
+}
+.search-meta code {
+  color: #409eff;
+  background: #ecf5ff;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
 .log-list {
   display: flex;
   flex-direction: column;
@@ -523,6 +608,11 @@ export default defineComponent({
   overflow-wrap: anywhere;
   tab-size: 2;
   line-height: 1.5;
+}
+.log-highlight {
+  color: inherit;
+  background: #fff1a8;
+  border-radius: 2px;
 }
 /* 长日志默认折叠到 6 行：底部渐隐表示还有内容，展开后撤掉限制 */
 .log-msg.is-long:not(.is-expanded) {

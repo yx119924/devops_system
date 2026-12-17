@@ -1,0 +1,183 @@
+diff --git a/backend/dvadmin/log/views/source.py b/backend/dvadmin/log/views/source.py
+index 1e46efe..e6a970a 100644
+--- a/backend/dvadmin/log/views/source.py
++++ b/backend/dvadmin/log/views/source.py
+@@ -51,0 +52,21 @@ MAX_PAGE_SIZE = 5000
++_MESSAGE_FIELDS = ('message', 'msg', 'log_message')
++_SEARCH_MODES = ('phrase', 'fulltext', 'advanced')
++
++
++def _keyword_query(keyword, mode):
++    """普通模式只搜索日志正文字段；高级模式保留 ES query_string 语法。"""
++    if mode == 'advanced':
++        return {'query_string': {'query': keyword, 'default_field': 'message'}}
++
++    clauses = []
++    for field in _MESSAGE_FIELDS:
++        query_options = {'query': keyword, '_name': field}
++        if mode == 'phrase':
++            clauses.append({
++                'match_phrase': {field: {**query_options, 'slop': 0}},
++            })
++        else:
++            clauses.append({
++                'match': {field: {**query_options, 'operator': 'or'}},
++            })
++    return {'bool': {'should': clauses, 'minimum_should_match': 1}}
+@@ -457,0 +479,3 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
++        search_mode = (body.get('search_mode') or 'phrase').strip().lower()
++        if search_mode not in _SEARCH_MODES:
++            return ErrorResponse(msg="关键字检索模式不合法")
+@@ -479 +503 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
+-            must.append({"query_string": {"query": keyword}})
++            must.append(_keyword_query(keyword, search_mode))
+@@ -569 +593 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
+-        logger.info("[log.search] source=%s index=%s level=%s size=%s offset=%s range=%s..%s "
++        logger.info("[log.search] source=%s index=%s level=%s search_mode=%s size=%s offset=%s range=%s..%s "
+@@ -571 +595 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
+-                    source.id, index, level or '-', size, offset, from_ts or '-', to_ts or '-',
++                    source.id, index, level or '-', search_mode, size, offset, from_ts or '-', to_ts or '-',
+diff --git a/web/src/views/log/search/index.vue b/web/src/views/log/search/index.vue
+index 084ff59..e2bf5d9 100644
+--- a/web/src/views/log/search/index.vue
++++ b/web/src/views/log/search/index.vue
+@@ -68 +68,12 @@
+-      <el-input v-model="keyword" placeholder="关键字（全文检索）" clearable style="width: 240px" @keyup.enter="doSearch" />
++      <el-select v-model="searchMode" style="width: 148px" aria-label="关键字检索模式">
++        <el-option label="短语匹配" value="phrase" />
++        <el-option label="全文检索" value="fulltext" />
++        <el-option label="高级检索" value="advanced" />
++      </el-select>
++      <el-input
++        v-model="keyword"
++        :placeholder="searchMode === 'advanced' ? 'ES 查询语法' : '关键字（仅检索正文）'"
++        clearable
++        style="width: 240px"
++        @keyup.enter="doSearch"
++      />
+@@ -79,0 +91,3 @@
++          <span v-if="appliedSearch.keyword" class="search-meta">
++            · {{ searchModeLabel(appliedSearch.mode) }}：<code>{{ appliedSearch.keyword }}</code>
++          </span>
+@@ -100 +114,6 @@
+-            >{{ row.log.message || '-' }}</div>
++            >
++              <template v-for="(part, partIndex) in row.parts" :key="partIndex">
++                <mark v-if="part.hit" class="log-highlight">{{ part.text }}</mark>
++                <template v-else>{{ part.text }}</template>
++              </template>
++            </div>
+@@ -130,0 +150,11 @@ import { GetEsList, GetEsIndices, GetEsFacets, SearchLogs } from './api';
++interface SearchCriteria {
++  index: string;
++  keyword: string;
++  mode: string;
++  level: string;
++  from: string;
++  to: string;
++  hosts: string[];
++  services: string[];
++}
++
+@@ -142,0 +173,11 @@ export default defineComponent({
++    const searchMode = ref('phrase');
++    const appliedSearch = ref<SearchCriteria>({
++      index: '',
++      keyword: '',
++      mode: 'phrase',
++      level: '',
++      from: '',
++      to: '',
++      hosts: [],
++      services: [],
++    });
+@@ -205,0 +247 @@ export default defineComponent({
++          parts: highlightParts(msg, appliedSearch.value.keyword),
+@@ -209,0 +252,22 @@ export default defineComponent({
++    /** 以纯文本片段渲染命中内容，不通过 v-html 注入日志里的 HTML。 */
++    const highlightParts = (text: string, term: string) => {
++      if (!term) return [{ text, hit: false }];
++      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
++      const matcher = new RegExp(escaped, 'gi');
++      const parts = [];
++      let cursor = 0;
++      let match = matcher.exec(text);
++      while (match) {
++        const at = match.index;
++        if (at > cursor) parts.push({ text: text.slice(cursor, at), hit: false });
++        parts.push({ text: match[0], hit: true });
++        cursor = matcher.lastIndex;
++        match = matcher.exec(text);
++      }
++      if (cursor < text.length) parts.push({ text: text.slice(cursor), hit: false });
++      return parts.length ? parts : [{ text, hit: false }];
++    };
++
++    const searchModeLabel = (mode: string) =>
++      ({ phrase: '短语匹配', fulltext: '全文检索', advanced: '高级检索' } as Record<string, string>)[mode] || '短语匹配';
++
+@@ -338 +402 @@ export default defineComponent({
+-    const fetchLogs = async (append: boolean) => {
++    const fetchLogs = async (append: boolean, criteria: SearchCriteria) => {
+@@ -341,3 +405,4 @@ export default defineComponent({
+-        index: indexPattern.value,
+-        keyword: keyword.value,
+-        level: level.value,
++        index: criteria.index,
++        keyword: criteria.keyword,
++        search_mode: criteria.mode,
++        level: criteria.level,
+@@ -347,4 +412,2 @@ export default defineComponent({
+-      if (timeRange.value && timeRange.value.length === 2) {
+-        params.from = timeRange.value[0];
+-        params.to = timeRange.value[1];
+-      }
++      if (criteria.from) params.from = criteria.from;
++      if (criteria.to) params.to = criteria.to;
+@@ -352,2 +415,2 @@ export default defineComponent({
+-      if (hosts.value.length) params.hosts = hosts.value;
+-      if (services.value.length) params.services = services.value;
++      if (criteria.hosts.length) params.hosts = criteria.hosts;
++      if (criteria.services.length) params.services = criteria.services;
+@@ -365 +428 @@ export default defineComponent({
+-      activeIndex.value = res.data?.index || indexPattern.value;
++      activeIndex.value = res.data?.index || criteria.index;
+@@ -380,0 +444,10 @@ export default defineComponent({
++      const criteria: SearchCriteria = {
++        index: indexPattern.value,
++        keyword: keyword.value.trim(),
++        mode: searchMode.value,
++        level: level.value,
++        from: timeRange.value?.[0] || '',
++        to: timeRange.value?.[1] || '',
++        hosts: [...hosts.value],
++        services: [...services.value],
++      };
+@@ -382 +455,4 @@ export default defineComponent({
+-        if (await fetchLogs(false)) searched.value = true;
++        if (await fetchLogs(false, criteria)) {
++          appliedSearch.value = criteria;
++          searched.value = true;
++        }
+@@ -394 +470 @@ export default defineComponent({
+-        await fetchLogs(true);
++        await fetchLogs(true, appliedSearch.value);
+@@ -420 +496 @@ export default defineComponent({
+-      timeRange, level, keyword, loading, searched, total, totalExact, logs,
++      timeRange, level, keyword, searchMode, appliedSearch, searchModeLabel, loading, searched, total, totalExact, logs,
+@@ -482,0 +559,9 @@ export default defineComponent({
++.search-meta {
++  margin-left: 4px;
++}
++.search-meta code {
++  color: #409eff;
++  background: #ecf5ff;
++  padding: 1px 5px;
++  border-radius: 4px;
++}
+@@ -526,0 +612,5 @@ export default defineComponent({
++.log-highlight {
++  color: inherit;
++  background: #fff1a8;
++  border-radius: 2px;
++}

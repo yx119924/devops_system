@@ -1,0 +1,548 @@
+<template>
+  <div class="log-search">
+    <!-- 筛选栏 -->
+    <div class="log-filter">
+      <el-select v-model="sourceId" placeholder="选择 ES 数据源" style="width: 200px" @change="onSourceChange">
+        <el-option v-for="s in sources" :key="s.id" :label="s.name" :value="s.id" />
+      </el-select>
+
+      <el-select
+        v-model="indexPattern"
+        placeholder="索引模式"
+        filterable
+        allow-create
+        default-first-option
+        clearable
+        :loading="indexLoading"
+        style="width: 340px"
+        @change="onIndexChange"
+      >
+        <el-option v-for="idx in indices" :key="idx.pattern" :label="idx.pattern" :value="idx.pattern">
+          <span style="float: left">{{ idx.pattern }}</span>
+          <span style="float: right; color: #909399; font-size: 12px; margin-left: 20px">
+            {{ idx.count ? idx.count + ' 索引 · ' + fmtDocs(idx.docs) + ' · ' + fmtSize(idx.size) : '暂无索引' }}
+          </span>
+        </el-option>
+      </el-select>
+      <el-button :loading="indexLoading" @click="loadIndices">刷新索引</el-button>
+
+      <el-date-picker
+        v-model="timeRange"
+        type="datetimerange"
+        range-separator="至"
+        start-placeholder="开始时间"
+        end-placeholder="结束时间"
+        value-format="YYYY-MM-DD HH:mm:ss"
+        :shortcuts="shortcuts"
+        style="width: 360px"
+      />
+      <el-select
+        v-model="hosts"
+        multiple
+        collapse-tags
+        collapse-tags-tooltip
+        filterable
+        clearable
+        :loading="facetLoading"
+        placeholder="主机 IP"
+        style="width: 200px"
+      >
+        <el-option v-for="h in hostOptions" :key="h.value" :label="`${h.value} (${h.count})`" :value="h.value" />
+      </el-select>
+      <el-select
+        v-model="services"
+        multiple
+        collapse-tags
+        collapse-tags-tooltip
+        filterable
+        clearable
+        :loading="facetLoading"
+        placeholder="服务"
+        style="width: 200px"
+      >
+        <el-option v-for="s in serviceOptions" :key="s.value" :label="`${s.value} (${s.count})`" :value="s.value" />
+      </el-select>
+      <el-select v-model="level" placeholder="级别" clearable style="width: 120px">
+        <el-option v-for="l in levels" :key="l" :label="l" :value="l" />
+      </el-select>
+      <el-input v-model="keyword" placeholder="关键字（全文检索）" clearable style="width: 240px" @keyup.enter="doSearch" />
+      <el-button type="primary" :loading="loading" @click="doSearch">查询</el-button>
+    </div>
+
+    <!-- 筛选项获取失败 / 字段类型不对时的提示（不阻断查询） -->
+    <div v-if="facetNotes.length" class="facet-note">⚠ {{ facetNotes.join('；') }}</div>
+
+    <!-- 结果 -->
+    <div class="log-result">
+      <div class="log-meta">
+        <template v-if="searched">
+          <span>已显示 {{ logs.length }} 条 / 共 {{ totalExact ? total : '≥ ' + total }} 条</span>
+          <span v-if="!totalExact" class="cap-tip">已达 ES 统计上限，实际更多（缩小时间范围可看准）</span>
+          <span v-if="activeIndex"> · 索引 <code>{{ activeIndex }}</code></span>
+        </template>
+        <span v-else>请选择数据源与索引模式后查询</span>
+      </div>
+      <el-empty v-if="searched && !logs.length" description="无匹配日志" :image-size="100" />
+      <div v-else class="log-list">
+        <div
+          v-for="row in rows"
+          :key="row.i"
+          class="log-item"
+          :class="rowLevelClass(row.log.level)"
+        >
+          <span class="log-time">{{ row.log.timestamp || '-' }}</span>
+          <el-tag :type="levelTag(row.log.level)" size="small" effect="light">{{ row.log.level || '-' }}</el-tag>
+          <div class="log-body">
+            <!-- 换行/缩进由 CSS white-space: pre-wrap 保留；超长日志默认折叠，点按钮展开 -->
+            <div
+              class="log-msg"
+              :class="{ 'is-long': row.long, 'is-expanded': expanded.has(row.i) }"
+            >{{ row.log.message || '-' }}</div>
+            <div v-if="row.long" class="log-toggle">
+              <el-button link type="primary" size="small" @click="toggleExpand(row.i)">
+                {{ expanded.has(row.i) ? '收起' : expandLabel(row) }}
+              </el-button>
+            </div>
+            <div class="log-sub" :title="row.log.file || ''">
+              <span v-if="row.log.host">{{ row.log.host }}</span>
+              <template v-if="row.log.service"> · {{ row.log.service }}</template>
+              <template v-if="row.log.env"> · {{ row.log.env }}</template>
+              <template v-if="row.log.file"> · {{ shortFile(row.log.file) }}</template>
+            </div>
+          </div>
+        </div>
+      </div>
+      <!-- 加载更多：ES 的 from+size 最多翻到 10000 条，到顶后提示缩小范围 -->
+      <div v-if="logs.length" class="load-more">
+        <el-button v-if="hasMore" :loading="loadingMore" @click="loadMore">加载更多</el-button>
+        <span v-else class="load-end">
+          {{ logs.length >= 10000 ? '已达 1 万条上限，请缩小时间范围或加关键字' : '已全部显示' }}
+        </span>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script lang="ts">
+import { computed, defineComponent, onMounted, ref } from 'vue';
+import { ElMessage } from 'element-plus';
+import { GetEsList, GetEsIndices, GetEsFacets, SearchLogs } from './api';
+
+export default defineComponent({
+  name: 'logSearch',
+  setup() {
+    const sources = ref<any[]>([]);
+    const sourceId = ref<number | null>(null);
+    const indices = ref<any[]>([]);
+    const indexPattern = ref('');
+    const indexLoading = ref(false);
+    const activeIndex = ref('');
+    const timeRange = ref<[string, string] | null>(null);
+    const level = ref('');
+    const keyword = ref('');
+    // 主机 / 服务筛选（值取自 ES 聚合，见 loadFacets）
+    const hosts = ref<string[]>([]);
+    const services = ref<string[]>([]);
+    const hostOptions = ref<any[]>([]);
+    const serviceOptions = ref<any[]>([]);
+    const facetLoading = ref(false);
+    const facetNotes = ref<string[]>([]);
+    const loading = ref(false);
+    // 分页状态（2026-11-30 加「加载更多」）
+    const loadingMore = ref(false);
+    const hasMore = ref(false);
+    // 首次查询直接取 5000 条；「加载更多」每次追加 1000 条（2026-11-30 用户要求）
+    // ★ 首次量大是为了「一眼看到足够的上下文」，代价是首屏渲染偏慢：
+    //   5000 个 .log-item 一次性进 DOM，低配机器会有 1~2 秒卡顿，属预期行为。
+    const INITIAL_SIZE = 5000;
+    const MORE_SIZE = 1000;
+    // ES 的 from+size 默认只允许翻到 10000 条（index.max_result_window）
+    const ES_MAX_WINDOW = 10000;
+    const searched = ref(false);
+    const total = ref(0);
+    const totalExact = ref(true);
+    const logs = ref<any[]>([]);
+    // 长日志折叠：超过阈值默认只显示 6 行，点「展开全文」看完整内容（2026-12-16）
+    const MAX_COLLAPSE_LINES = 6;
+    const MAX_COLLAPSE_CHARS = 400;
+    // 已展开的行下标（用新 Set 替换触发响应式，避免依赖 reactive(Set) 的变更通知）
+    const expanded = ref<Set<number>>(new Set());
+
+    const levels = ['critical', 'error', 'warning', 'info', 'debug'];
+    const shortcuts = [
+      { text: '最近15分钟', value: () => { const e = new Date(); const s = new Date(e.getTime() - 15 * 60 * 1000); return [s, e]; } },
+      { text: '最近1小时', value: () => { const e = new Date(); const s = new Date(e.getTime() - 60 * 60 * 1000); return [s, e]; } },
+      { text: '最近1天', value: () => { const e = new Date(); const s = new Date(e.getTime() - 24 * 60 * 60 * 1000); return [s, e]; } },
+    ];
+
+    const levelTag = (lv: string) => {
+      const m: any = { critical: 'danger', error: 'danger', warning: 'warning', info: 'info', debug: 'info' };
+      // ES 返回的 level 可能是大写（ERROR / WARN），统一小写再匹配
+      return m[String(lv || '').toLowerCase()] || 'info';
+    };
+
+    /** error / critical 整行加淡红底 + 左侧红条，长列表里一眼定位（fatal 是部分索引的原始写法） */
+    const rowLevelClass = (lv: string) => {
+      const v = String(lv || '').toLowerCase();
+      return v === 'error' || v === 'critical' || v === 'fatal' ? 'is-error' : '';
+    };
+
+    /**
+     * 列表渲染用的行视图：一次性算好行数 / 字符数 / 是否超长。
+     * ★ 不要写进模板每次重渲染现算（5000 条 × split 会拖慢展开/收起），
+     *   也不要按行拆成 DOM 节点（5000 条 × 几十行 = 几十万节点，页面会卡死），
+     *   全文只在同一个文本节点里，折叠纯靠 CSS max-height。
+     */
+    const rows = computed(() =>
+      logs.value.map((log: any, i: number) => {
+        const msg = String(log.message || '-');
+        const lines = msg.split(/\r?\n/).length;
+        return {
+          i,
+          log,
+          lines,
+          chars: msg.length,
+          long: lines > MAX_COLLAPSE_LINES || msg.length > MAX_COLLAPSE_CHARS,
+        };
+      }),
+    );
+
+    const expandLabel = (row: any) => `展开全文（共 ${row.lines} 行 / ${row.chars} 字符）`;
+
+    const toggleExpand = (i: number) => {
+      const next = new Set(expanded.value);
+      if (next.has(i)) next.delete(i);
+      else next.add(i);
+      expanded.value = next;
+    };
+
+    /** 文档数格式化：12.5万 / 1.20亿 */
+    const fmtDocs = (n: number) => {
+      if (!n) return '0';
+      if (n >= 100000000) return (n / 100000000).toFixed(2) + '亿';
+      if (n >= 10000) return (n / 10000).toFixed(1) + '万';
+      return String(n);
+    };
+
+    /** 存储占用格式化：1.2GB / 128MB */
+    const fmtSize = (b: number) => {
+      if (!b) return '0';
+      const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+      let i = 0;
+      let v = b;
+      while (v >= 1024 && i < units.length - 1) {
+        v /= 1024;
+        i += 1;
+      }
+      return v.toFixed(v >= 100 || i === 0 ? 0 : 1) + units[i];
+    };
+
+    /** 日志路径只显示文件名，完整路径挂在 title 上 */
+    const shortFile = (p: string) => {
+      if (!p) return '';
+      const i = p.lastIndexOf('/');
+      return i >= 0 ? p.slice(i + 1) : p;
+    };
+
+    /** 拉取索引模式列表（滚动索引已在后端归并成通配模式） */
+    const loadIndices = async () => {
+      if (!sourceId.value) return;
+      indexLoading.value = true;
+      try {
+        const res: any = await GetEsIndices(sourceId.value);
+        if (res?.code === 2000) {
+          indices.value = res.data?.list || [];
+          // 优先选中数据源上配置的索引模式
+          const cur = indices.value.find((x: any) => x.current) || indices.value[0];
+          indexPattern.value = cur?.pattern || res.data?.current || '';
+        } else {
+          indices.value = [];
+          ElMessage.error(res?.msg || '索引列表获取失败');
+        }
+      } catch (e) {
+        ElMessage.error('索引列表获取异常');
+      } finally {
+        indexLoading.value = false;
+      }
+    };
+
+    /**
+     * 拉取当前索引下的主机 / 服务选项。
+     *
+     * ★ 选项来自 ES 的 terms 聚合（= 当前索引里**真实出现过**的值），
+     *   既不是 CMDB 也不是写死列表 —— 否则会出现「选得到却查不到」的项。
+     * ★ 拉完必须剔除「已选但新索引里不存在」的值，否则会带着失效条件去查，
+     *   表现是「明明选了主机却 0 条」，而用户看不出条件已经失效。
+     */
+    const loadFacets = async () => {
+      if (!sourceId.value || !indexPattern.value) return;
+      facetLoading.value = true;
+      try {
+        const res: any = await GetEsFacets(sourceId.value, indexPattern.value);
+        if (res?.code === 2000) {
+          hostOptions.value = res.data?.hosts || [];
+          serviceOptions.value = res.data?.services || [];
+          facetNotes.value = res.data?.notes || [];
+          const hs = new Set(hostOptions.value.map((x: any) => x.value));
+          const ss = new Set(serviceOptions.value.map((x: any) => x.value));
+          hosts.value = hosts.value.filter((v) => hs.has(v));
+          services.value = services.value.filter((v) => ss.has(v));
+        } else {
+          hostOptions.value = [];
+          serviceOptions.value = [];
+          facetNotes.value = [res?.msg || '筛选项获取失败'];
+        }
+      } catch (e) {
+        hostOptions.value = [];
+        serviceOptions.value = [];
+        facetNotes.value = ['筛选项获取异常'];
+      } finally {
+        facetLoading.value = false;
+      }
+    };
+
+    /** 切数据源时清空筛选（不同数据源的字段值不可互用） */
+    const resetFacets = () => {
+      hosts.value = [];
+      services.value = [];
+      hostOptions.value = [];
+      serviceOptions.value = [];
+      facetNotes.value = [];
+    };
+
+    const onSourceChange = async () => {
+      searched.value = false;
+      logs.value = [];
+      expanded.value = new Set();
+      total.value = 0;
+      totalExact.value = true;
+      activeIndex.value = '';
+      resetFacets();
+      await loadIndices();
+      await loadFacets();
+    };
+
+    /** 切换索引后先刷新可选值再开查，省一次点击 */
+    const onIndexChange = async () => {
+      if (!sourceId.value || !indexPattern.value) return;
+      await loadFacets();
+      doSearch();
+    };
+
+    /**
+     * 取一页日志。append=true 表示「加载更多」，否则是全新查询（重置列表）。
+     *
+     * ★ from_offset 直接用 `logs.value.length`，**不要**另外维护一个 offset 计数器：
+     *   两个数一旦不同步（比如某次请求中途失败），就会出现跳页或重复 —— 而且不报错。
+     */
+    const fetchLogs = async (append: boolean) => {
+      const pageSize = append ? MORE_SIZE : INITIAL_SIZE;
+      const params: any = {
+        index: indexPattern.value,
+        keyword: keyword.value,
+        level: level.value,
+        size: pageSize,
+        from_offset: append ? logs.value.length : 0,
+      };
+      if (timeRange.value && timeRange.value.length === 2) {
+        params.from = timeRange.value[0];
+        params.to = timeRange.value[1];
+      }
+      // 只在有选择时才带该条件：传空数组会让后端生成空 terms（等于「匹配不到任何东西」）
+      if (hosts.value.length) params.hosts = hosts.value;
+      if (services.value.length) params.services = services.value;
+      const res: any = await SearchLogs(sourceId.value, params);
+      if (res?.code !== 2000) {
+        ElMessage.error(res?.msg || (append ? '加载更多失败' : '查询失败'));
+        return false;
+      }
+      const items = res.data?.logs || [];
+      // 全新查询：清空上一批的展开态；「加载更多」追加在尾部，原有下标不变，展开态保留
+      if (!append) expanded.value = new Set();
+      logs.value = append ? logs.value.concat(items) : items;
+      total.value = res.data?.total ?? 0;
+      totalExact.value = res.data?.total_exact !== false;
+      activeIndex.value = res.data?.index || indexPattern.value;
+      // 还能不能再翻：这一批取满了，且没撞上 ES 的 1 万条翻页上限
+      hasMore.value = items.length === pageSize && logs.value.length < ES_MAX_WINDOW;
+      return true;
+    };
+
+    const doSearch = async () => {
+      if (!sourceId.value) {
+        ElMessage.warning('请先选择 ES 数据源');
+        return;
+      }
+      if (!indexPattern.value) {
+        ElMessage.warning('请先选择索引模式');
+        return;
+      }
+      loading.value = true;
+      try {
+        if (await fetchLogs(false)) searched.value = true;
+      } catch (e) {
+        ElMessage.error('查询异常');
+      } finally {
+        loading.value = false;
+      }
+    };
+
+    const loadMore = async () => {
+      if (loadingMore.value || !hasMore.value) return;
+      loadingMore.value = true;
+      try {
+        await fetchLogs(true);
+      } catch (e) {
+        ElMessage.error('加载更多异常');
+      } finally {
+        loadingMore.value = false;
+      }
+    };
+
+    onMounted(async () => {
+      try {
+        const res: any = await GetEsList();
+        if (res?.code === 2000) {
+          sources.value = res.data || [];
+          if (sources.value.length) {
+            sourceId.value = sources.value[0].id;
+            await loadIndices();
+            await loadFacets();
+          }
+        }
+      } catch (e) {
+        // 静默
+      }
+    });
+
+    return {
+      sources, sourceId, indices, indexPattern, indexLoading, activeIndex,
+      timeRange, level, keyword, loading, searched, total, totalExact, logs,
+      rows, expanded,
+      hosts, services, hostOptions, serviceOptions, facetLoading, facetNotes,
+      loadingMore, hasMore,
+      levels, shortcuts, levelTag, rowLevelClass, expandLabel, toggleExpand,
+      fmtDocs, fmtSize, shortFile, loadIndices, loadFacets, onSourceChange, onIndexChange, doSearch, loadMore,
+    };
+  },
+});
+</script>
+
+<style scoped>
+.log-search {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.log-filter {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  background: #fff;
+  border-radius: 10px;
+  border: 1px solid #ebeef5;
+}
+.facet-note {
+  font-size: 12px;
+  color: #e6a23c;
+  background: #fdf6ec;
+  border: 1px solid #faecd8;
+  border-radius: 6px;
+  padding: 6px 12px;
+  line-height: 1.5;
+}
+.log-result {
+  background: #fff;
+  border-radius: 10px;
+  border: 1px solid #ebeef5;
+  padding: 14px 16px;
+  min-height: 400px;
+}
+.log-meta {
+  font-size: 13px;
+  color: #909399;
+  padding-bottom: 10px;
+  border-bottom: 1px solid #f0f2f5;
+  margin-bottom: 6px;
+}
+.log-meta code {
+  color: #409eff;
+  background: #ecf5ff;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+.cap-tip {
+  color: #e6a23c;
+  margin-left: 6px;
+  font-size: 12px;
+}
+.log-list {
+  display: flex;
+  flex-direction: column;
+}
+.load-more {
+  display: flex;
+  justify-content: center;
+  padding: 16px 0 6px;
+}
+.load-end {
+  font-size: 12px;
+  color: #909399;
+}
+.log-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px 10px;
+  border-bottom: 1px solid #f5f7fa;
+  font-family: monospace;
+}
+.log-item:last-child { border-bottom: none; }
+/* error 级别：左侧红条用 inset shadow，不占布局宽度，行内容不会左右错位 */
+.log-item.is-error {
+  background: #fff8f8;
+  box-shadow: inset 3px 0 0 #f56c6c;
+}
+.log-time {
+  font-size: 12px;
+  color: #909399;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  min-width: 150px;
+}
+.log-body { flex: 1; min-width: 0; }
+.log-msg {
+  font-size: 13px;
+  color: #303133;
+  /* ★ 保留日志原文的换行 / 缩进 / Tab（HTML 默认会把这些空白全折成一个空格，堆栈就糊成一段） */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+  line-height: 1.5;
+}
+/* 长日志默认折叠到 6 行：底部渐隐表示还有内容，展开后撤掉限制 */
+.log-msg.is-long:not(.is-expanded) {
+  max-height: calc(1.5em * 6);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(180deg, #000 85%, transparent 100%);
+  mask-image: linear-gradient(180deg, #000 85%, transparent 100%);
+}
+.log-toggle {
+  margin-top: 2px;
+  line-height: 1.4;
+}
+.log-toggle .el-button {
+  padding: 0;
+  height: auto;
+  font-size: 12px;
+}
+.log-sub {
+  font-size: 12px;
+  color: #c0c4cc;
+  margin-top: 3px;
+}
+</style>
