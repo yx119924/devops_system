@@ -81,7 +81,7 @@
 					<div v-if="progressError" class="build-progress-error">{{ progressError }}</div>
 				</div>
 				<div class="log-toolbar">
-					<el-button size="small" :loading="logLoading" @click="loadLog">刷新日志</el-button>
+					<el-button size="small" :loading="logLoading" @click="pollBuild()">刷新日志</el-button>
 					<el-checkbox v-model="autoScroll" size="small" style="margin-left: 10px">自动滚动</el-checkbox>
 					<span class="log-status" v-if="logBuilding">
 						<el-tag type="warning" size="small">构建中...</el-tag>
@@ -102,6 +102,17 @@ import { ElMessage } from 'element-plus';
 import { BtnPermissionStore } from '/@/stores/btnPermission';
 import { GetServers, GetJobs, Build, GetJobParams, GetJobStatus, GetConsole } from './api';
 import BuildParamDialog from './BuildParamDialog.vue';
+
+function formatBuildLog(text: string) {
+	// ConsoleNote 和步骤正文可能在同一行，必须先移除完整注解，再清理终端控制序列。
+	return text
+		.replace(/\x1b\[8mha:[A-Za-z0-9+/]+=*\x1b\[0m/g, '')
+		.replace(/\x1b\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)/g, '')
+		.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+		.replace(/^\[Pipeline\] \{ \((.+)\)[ \t]*$/gm, '========== $1 ==========')
+		// 只隐藏独占一行的流程标记，带参数、错误信息或未知步骤的行原样保留。
+		.replace(/^\[Pipeline\] (?:[{}]|(?:\/\/ )?(?:stage|withEnv|withCredentials|tool|envVarsForTool|node|script|dir|timestamps))[ \t]*(?:\r?\n|$)/gm, '');
+}
 
 export default defineComponent({
 	name: "jenkinsJob",
@@ -313,8 +324,12 @@ export default defineComponent({
 			openLog(row.full_path);
 		};
 
+		let logStream = { tail: '', busy: false };
 		const openLog = (jobName: string, queueId?: number) => {
 			stopLogPolling();
+			logStream = { tail: '', busy: false };
+			logLoading.value = false;
+			logMoreData.value = false;
 			logStart.value = 0;
 			trackedQueueId.value = queueId || null;
 			logBuildNumber.value = queueId ? '' : 'lastBuild';
@@ -343,7 +358,6 @@ export default defineComponent({
 		const progressError = ref('');
 		const progressElapsedMs = ref(0);
 		let progressTimer: ReturnType<typeof setInterval> | null = null;
-		let pollingBuild = false;
 		const progressLabel = computed(() => {
 			const labels: Record<string, string> = {
 				pending: '排队中', running: '构建中', success: '构建成功',
@@ -377,8 +391,10 @@ export default defineComponent({
 
 		const refreshBuildProgress = async () => {
 			if (!trackedQueueId.value || !serverId.value) return;
+			const stream = logStream;
 			try {
 				const res: any = await GetJobStatus(serverId.value, logJob.value, trackedQueueId.value);
+				if (stream !== logStream) return;
 				if (res.code !== 2000) throw new Error(res.msg || '读取构建状态失败');
 				const data = res.data || {};
 				progressStatusRaw.value = data.status || (data.building ? 'running' : 'unknown');
@@ -392,12 +408,14 @@ export default defineComponent({
 				logLoaded.value = true;
 				if (data.number != null && String(data.number) !== String(logBuildNumber.value)) {
 					logBuildNumber.value = String(data.number);
+					stream.tail = '';
 					logStart.value = 0;
 					logText.value = '';
 				}
 				if (!data.building && data.duration != null) progressElapsedMs.value = Number(data.duration);
 				else updateElapsed();
 			} catch (error: any) {
+				if (stream !== logStream) return;
 				progressError.value = String(error?.message || '读取构建状态失败');
 			}
 		};
@@ -410,7 +428,7 @@ export default defineComponent({
 			progressElapsedMs.value = Number.isNaN(startedAt) ? 0 : Math.max(0, Date.now() - startedAt);
 		};
 
-		const loadLog = async (first = false) => {
+		const loadLog = async () => {
 			if (!serverId.value || !logJob.value) return;
 			if (trackedQueueId.value && !progressBuildNumber.value) {
 				logText.value = progressError.value
@@ -418,10 +436,12 @@ export default defineComponent({
 					: '等待 Jenkins 分配执行器，构建开始后将在此显示日志。';
 				return;
 			}
+			const stream = logStream;
 			logLoading.value = true;
 			try {
-				if (first) {
+				if (logBuildNumber.value === 'lastBuild') {
 					const st: any = await GetJobStatus(serverId.value, logJob.value, trackedQueueId.value || undefined);
+					if (stream !== logStream) return;
 					if (st.code === 2000 && st.data?.number != null) {
 						logBuildNumber.value = st.data.number;
 					} else {
@@ -432,14 +452,20 @@ export default defineComponent({
 					}
 				}
 				const res: any = await GetConsole(serverId.value, logJob.value, logBuildNumber.value, logStart.value);
-				if (res.code === 2000) {
-					logText.value += res.data?.text || '';
-					logStart.value = Number(res.data?.size || logStart.value);
+				if (stream === logStream && res.code === 2000) {
+					// 按完整行识别跨请求的注解、颜色和步骤；最后一批也显示无换行的尾行。
+					const raw = stream.tail + (res.data?.text || '');
 					const more = res.data?.more;
+					const end = more ? raw.lastIndexOf('\n') + 1 : raw.length;
+					stream.tail = raw.slice(end);
+					logText.value += formatBuildLog(raw.slice(0, end));
+					// 增量游标始终使用 Jenkins 的原始字节偏移，不能按清理后的文本长度计算。
+					logStart.value = Number(res.data?.size || logStart.value);
 					logMoreData.value = !!more;
 					// 同步构建状态
 					if (!trackedQueueId.value) {
 						const st2: any = await GetJobStatus(serverId.value, logJob.value);
+						if (stream !== logStream) return;
 						logBuilding.value = !!st2.data?.building;
 						logResult.value = st2.data?.result || '';
 					}
@@ -450,7 +476,7 @@ export default defineComponent({
 					if (autoScroll.value) scrollToBottom();
 				}
 			} finally {
-				logLoading.value = false;
+				if (stream === logStream) logLoading.value = false;
 			}
 		};
 
@@ -473,14 +499,16 @@ export default defineComponent({
 		};
 
 		const pollBuild = async () => {
-			if (pollingBuild) return;
-			pollingBuild = true;
+			const stream = logStream;
+			if (stream.busy) return;
+			stream.busy = true;
 			try {
 				if (trackedQueueId.value) await refreshBuildProgress();
+				if (stream !== logStream) return;
 				await loadLog();
-				if (trackedQueueId.value && !logBuilding.value && !logMoreData.value) stopLogPolling();
+				if (stream === logStream && trackedQueueId.value && !logBuilding.value && !logMoreData.value) stopLogPolling();
 			} finally {
-				pollingBuild = false;
+				stream.busy = false;
 			}
 		};
 
@@ -507,7 +535,7 @@ export default defineComponent({
 			progressEstimateMs, progressPercent, progressIndeterminate, progressStatus,
 			progressStatusRaw, progressQueueReason, progressError, formatDuration,
 			autoScroll, logBodyRef,
-			colorInfo, onServerChange, loadJobs, onBuild, onBuildConfirm, onViewLog, loadLog,
+			colorInfo, onServerChange, loadJobs, onBuild, onBuildConfirm, onViewLog, pollBuild,
 		};
 	}
 });
