@@ -77,9 +77,6 @@
 						:status="progressStatus"
 						:stroke-width="12"
 					/>
-					<div v-if="progressEstimateMs && progressStatusRaw === 'running'" class="build-progress-reason">
-						百分比按 Jenkins 预计耗时估算
-					</div>
 					<div v-if="progressQueueReason" class="build-progress-reason">{{ progressQueueReason }}</div>
 					<div v-if="progressError" class="build-progress-error">{{ progressError }}</div>
 				</div>
