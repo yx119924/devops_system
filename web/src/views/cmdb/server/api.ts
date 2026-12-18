@@ -24,6 +24,14 @@ export function DelObj(id: DelReq) {
 }
 
 // ---------------- 资产授权（ServerGrant）----------------
+export function BatchServerIds(params: Record<string, any>) {
+	return request({ url: apiPrefix + 'batch_grant/', method: 'get', params });
+}
+
+export function BatchGrant(params: Record<string, any>, data: Record<string, any>) {
+	return request({ url: apiPrefix + 'batch_grant/', method: 'post', params, data });
+}
+
 export const grantPrefix = '/cmdb/server_grant/';
 
 /** 授权弹窗的下拉数据：可授权的角色 + 用户 */

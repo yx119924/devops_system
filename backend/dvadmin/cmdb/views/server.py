@@ -144,6 +144,13 @@ class ServerViewSet(CustomModelViewSet):
         self.request._xwops_grant_levels = grant_levels(user)
         return restrict_servers(qs, user)
 
+    @action(methods=['GET', 'POST'], detail=False, permission_classes=[IsAuthenticated],
+            url_path='batch_grant')
+    def batch_grant(self, request):
+        """按列表的可见范围和筛选条件选取服务器，预览或提交增量变更。"""
+        from .batch_grant import handle_batch
+        return handle_batch(request, self)
+
     # Excel 导入
     import_serializer_class = ImportServerSerializer
     # ★ 2026-10-13：dict 形式（外键/枚举）的字段**必须**配 `display` ——

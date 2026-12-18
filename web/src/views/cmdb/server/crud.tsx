@@ -3,7 +3,11 @@ import { dict, UserPageQuery, AddReq, DelReq, EditReq, CreateCrudOptionsProps, C
 import { BtnPermissionStore } from '/@/stores/btnPermission';
 
 export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOptionsProps): CreateCrudOptionsRet {
-  const pageRequest = async (query: UserPageQuery) => await api.GetList(query);
+  const pageRequest = async (query: UserPageQuery) => {
+    const result: any = await api.GetList(query);
+    if (result.code === 2000) context.setPage(query, result);
+    return result;
+  };
   const editRequest = async ({ form, row }: EditReq) => { form.id = row.id; return await api.UpdateObj(form); };
   const delRequest = async ({ row }: DelReq) => await api.DelObj(row.id);
   const addRequest = async ({ form }: AddReq) => await api.AddObj(form);
@@ -45,6 +49,14 @@ export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOp
         },
       },
       columns: {
+        batchSelection: {
+          title: '选择', form: { show: false }, search: { show: false },
+          column: {
+            show: context.canBatch, width: 52, align: 'center', fixed: 'left', columnSetDisabled: true,
+            renderHeader: () => context.renderSelect(),
+            cellRender: ({ row }: any) => context.renderSelect(row),
+          },
+        },
         _index: {
           title: '序号',
           form: { show: false },
@@ -93,6 +105,7 @@ export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOp
           form: { component: { placeholder: '请选择机房', clearable: true } },
         },
         environment: {
+          search: { show: true, component: { clearable: true } },
           title: '环境',
           type: 'dict-select',
           dict: dict({
@@ -104,6 +117,7 @@ export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOp
           form: { component: { placeholder: '请选择环境', clearable: true } },
         },
         business_line: {
+          search: { show: true, component: { clearable: true } },
           title: '业务线',
           type: 'dict-select',
           dict: dict({

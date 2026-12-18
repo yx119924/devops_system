@@ -154,7 +154,7 @@ class ServerGrantViewSet(CustomModelViewSet):
         这里在事务里一次性重建，要么全生效要么全不生效。
         """
         try:
-            server = Server.objects.get(pk=pk)
+            server = Server.objects.select_for_update().get(pk=pk)
         except Server.DoesNotExist:
             raise ValidationError('服务器不存在')
 
@@ -312,6 +312,8 @@ class ServerGrantViewSet(CustomModelViewSet):
                          'user_id': None, 'level': level})
 
         if submitted:
+            # 与单台、批量入口按相同顺序获取服务器锁，避免并发重建同一条授权。
+            list(Server.objects.filter(pk__in=submitted).order_by('pk').select_for_update().values_list('pk', flat=True))
             ServerGrant.objects.filter(role_id=role.pk, server_id__in=submitted).delete()
         if keep:
             ServerGrant.objects.bulk_create([ServerGrant(**r) for r in keep])
