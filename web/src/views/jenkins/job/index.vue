@@ -25,7 +25,7 @@
 					<el-table-column label="Job / 目录" min-width="300" show-overflow-tooltip>
 						<template #default="{ row }">
 							<span v-if="row.is_folder" class="folder-name">{{ row.name }}</span>
-							<el-link v-else type="primary" :href="row.url" target="_blank" :underline="false">{{ row.name }}</el-link>
+							<span v-else class="job-name">{{ row.name }}</span>
 						</template>
 					</el-table-column>
 					<el-table-column label="状态" width="100" align="center">
@@ -64,6 +64,25 @@
 
 			<!-- 日志弹窗 -->
 			<el-dialog v-model="logDialogVisible" :title="`构建日志 - ${logJob}`" width="72%" top="6vh" destroy-on-close>
+				<div v-if="trackedQueueId" class="build-progress">
+					<div class="build-progress-heading">
+						<strong>{{ progressLabel }}</strong>
+						<span v-if="progressBuildNumber">#{{ progressBuildNumber }}</span>
+						<span v-if="progressStartedAt">已耗时 {{ formatDuration(progressElapsedMs) }}</span>
+					</div>
+					<el-progress
+						:percentage="progressPercent"
+						:indeterminate="progressIndeterminate"
+						:duration="3"
+						:status="progressStatus"
+						:stroke-width="12"
+					/>
+					<div v-if="progressEstimateMs && progressStatusRaw === 'running'" class="build-progress-reason">
+						百分比按 Jenkins 预计耗时估算
+					</div>
+					<div v-if="progressQueueReason" class="build-progress-reason">{{ progressQueueReason }}</div>
+					<div v-if="progressError" class="build-progress-error">{{ progressError }}</div>
+				</div>
 				<div class="log-toolbar">
 					<el-button size="small" :loading="logLoading" @click="loadLog">刷新日志</el-button>
 					<el-checkbox v-model="autoScroll" size="small" style="margin-left: 10px">自动滚动</el-checkbox>
@@ -237,7 +256,7 @@ export default defineComponent({
 					ElMessage.success(res.msg || '已触发构建');
 					buildDialogVisible.value = false;
 					// 触发后自动打开日志，能立刻看到排队/执行情况
-					openLog(job);
+					openLog(job, res.data?.queue_id);
 					return true;
 				}
 				ElMessage.error(res.msg || '触发构建失败');
@@ -297,27 +316,115 @@ export default defineComponent({
 			openLog(row.full_path);
 		};
 
-		const openLog = (jobName: string) => {
+		const openLog = (jobName: string, queueId?: number) => {
 			stopLogPolling();
 			logStart.value = 0;
-			logBuildNumber.value = 'lastBuild';
+			trackedQueueId.value = queueId || null;
+			logBuildNumber.value = queueId ? '' : 'lastBuild';
 			logJob.value = jobName;
 			logText.value = '';
 			logBuilding.value = true;
 			logLoaded.value = false;
 			logResult.value = '';
+			progressStatusRaw.value = 'pending';
+			progressBuildNumber.value = null;
+			progressStartedAt.value = '';
+			progressEstimateMs.value = 0;
+			progressQueueReason.value = '';
+			progressError.value = '';
 			logDialogVisible.value = true;
-			loadLog(true);
+			pollBuild();
 			startLogPolling();
+		};
+
+		const trackedQueueId = ref<number | null>(null);
+		const progressStatusRaw = ref('pending');
+		const progressBuildNumber = ref<number | null>(null);
+		const progressStartedAt = ref('');
+		const progressEstimateMs = ref(0);
+		const progressQueueReason = ref('');
+		const progressError = ref('');
+		const progressElapsedMs = ref(0);
+		let progressTimer: ReturnType<typeof setInterval> | null = null;
+		let pollingBuild = false;
+		const progressLabel = computed(() => {
+			const labels: Record<string, string> = {
+				pending: '排队中', running: '构建中', success: '构建成功',
+				failure: '构建失败', aborted: '已中止', unstable: '构建不稳定',
+				not_built: '未执行', unknown: '状态待核对',
+			};
+			return labels[progressStatusRaw.value] || '等待构建状态';
+		});
+		const progressPercent = computed(() => {
+			if (progressStatusRaw.value === 'success' || progressStatusRaw.value === 'failure'
+				|| progressStatusRaw.value === 'aborted' || progressStatusRaw.value === 'unstable'
+				|| progressStatusRaw.value === 'not_built') return 100;
+			if (!progressEstimateMs.value || !progressStartedAt.value) return 0;
+			return Math.min(99, Math.floor(progressElapsedMs.value / progressEstimateMs.value * 100));
+		});
+		const progressIndeterminate = computed(() => progressStatusRaw.value === 'pending'
+			|| (!progressEstimateMs.value && progressStatusRaw.value === 'running'));
+		const progressStatus = computed(() => {
+			if (progressStatusRaw.value === 'success') return 'success';
+			if (progressStatusRaw.value === 'failure' || progressStatusRaw.value === 'aborted') return 'exception';
+			if (progressStatusRaw.value === 'unstable' || progressStatusRaw.value === 'unknown') return 'warning';
+			return undefined;
+		});
+		const formatDuration = (value: number) => {
+			const seconds = Math.max(0, Math.floor(value / 1000));
+			const hours = Math.floor(seconds / 3600);
+			const minutes = Math.floor((seconds % 3600) / 60);
+			const rest = seconds % 60;
+			return hours ? `${hours}小时${minutes}分` : minutes ? `${minutes}分${rest}秒` : `${rest}秒`;
+		};
+
+		const refreshBuildProgress = async () => {
+			if (!trackedQueueId.value || !serverId.value) return;
+			try {
+				const res: any = await GetJobStatus(serverId.value, logJob.value, trackedQueueId.value);
+				if (res.code !== 2000) throw new Error(res.msg || '读取构建状态失败');
+				const data = res.data || {};
+				progressStatusRaw.value = data.status || (data.building ? 'running' : 'unknown');
+				progressBuildNumber.value = data.number ?? null;
+				progressStartedAt.value = data.started_at || '';
+				progressEstimateMs.value = Number(data.estimatedDuration || 0);
+				progressQueueReason.value = data.queue_reason || '';
+				progressError.value = '';
+				logBuilding.value = !!data.building;
+				logResult.value = data.result || '';
+				logLoaded.value = true;
+				if (data.number != null && String(data.number) !== String(logBuildNumber.value)) {
+					logBuildNumber.value = String(data.number);
+					logStart.value = 0;
+					logText.value = '';
+				}
+				if (!data.building && data.duration != null) progressElapsedMs.value = Number(data.duration);
+				else updateElapsed();
+			} catch (error: any) {
+				progressError.value = String(error?.message || '读取构建状态失败');
+			}
+		};
+		const updateElapsed = () => {
+			if (!progressStartedAt.value) {
+				progressElapsedMs.value = 0;
+				return;
+			}
+			const startedAt = new Date(progressStartedAt.value.replace(' ', 'T')).getTime();
+			progressElapsedMs.value = Number.isNaN(startedAt) ? 0 : Math.max(0, Date.now() - startedAt);
 		};
 
 		const loadLog = async (first = false) => {
 			if (!serverId.value || !logJob.value) return;
+			if (trackedQueueId.value && !progressBuildNumber.value) {
+				logText.value = progressError.value
+					? '无法读取本次构建状态，请稍后刷新。'
+					: '等待 Jenkins 分配执行器，构建开始后将在此显示日志。';
+				return;
+			}
 			logLoading.value = true;
 			try {
 				if (first) {
-					// 先拿 lastBuild 号
-					const st: any = await GetJobStatus(serverId.value, logJob.value);
+					const st: any = await GetJobStatus(serverId.value, logJob.value, trackedQueueId.value || undefined);
 					if (st.code === 2000 && st.data?.number != null) {
 						logBuildNumber.value = st.data.number;
 					} else {
@@ -332,12 +439,15 @@ export default defineComponent({
 					logText.value += res.data?.text || '';
 					logStart.value = Number(res.data?.size || logStart.value);
 					const more = res.data?.more;
+					logMoreData.value = !!more;
 					// 同步构建状态
-					const st2: any = await GetJobStatus(serverId.value, logJob.value);
-					logBuilding.value = !!st2.data?.building;
-					logResult.value = st2.data?.result || '';
+					if (!trackedQueueId.value) {
+						const st2: any = await GetJobStatus(serverId.value, logJob.value);
+						logBuilding.value = !!st2.data?.building;
+						logResult.value = st2.data?.result || '';
+					}
 					logLoaded.value = true;
-					if (!more && !logBuilding.value) {
+					if (!trackedQueueId.value && !more && !logBuilding.value) {
 						stopLogPolling();
 					}
 					if (autoScroll.value) scrollToBottom();
@@ -349,17 +459,32 @@ export default defineComponent({
 
 		const logBuildNumber = ref('lastBuild');
 		const logStart = ref(0);
+		const logMoreData = ref(false);
 
 		const startLogPolling = () => {
 			stopLogPolling();
 			logTimer = setInterval(() => {
 				if (!logDialogVisible.value) { stopLogPolling(); return; }
-				loadLog();
+				pollBuild();
 			}, 3000);
+			progressTimer = setInterval(updateElapsed, 1000);
 		};
 
 		const stopLogPolling = () => {
 			if (logTimer) { clearInterval(logTimer); logTimer = null; }
+			if (progressTimer) { clearInterval(progressTimer); progressTimer = null; }
+		};
+
+		const pollBuild = async () => {
+			if (pollingBuild) return;
+			pollingBuild = true;
+			try {
+				if (trackedQueueId.value) await refreshBuildProgress();
+				await loadLog();
+				if (trackedQueueId.value && !logBuilding.value && !logMoreData.value) stopLogPolling();
+			} finally {
+				pollingBuild = false;
+			}
 		};
 
 		const scrollToBottom = async () => {
@@ -381,6 +506,9 @@ export default defineComponent({
 			hasAuth,
 			buildDialogVisible, buildJob, building, probingJob, buildProbeError,
 			logDialogVisible, logJob, logText, logLoading, logBuilding, logLoaded, logResult,
+			trackedQueueId, progressLabel, progressBuildNumber, progressStartedAt, progressElapsedMs,
+			progressEstimateMs, progressPercent, progressIndeterminate, progressStatus,
+			progressStatusRaw, progressQueueReason, progressError, formatDuration,
 			autoScroll, logBodyRef,
 			colorInfo, onServerChange, loadJobs, onBuild, onBuildConfirm, onViewLog, loadLog,
 		};
@@ -414,6 +542,10 @@ export default defineComponent({
 	color: #606266;
 	font-weight: 500;
 }
+.job-name {
+	color: #303133;
+	cursor: default;
+}
 .path-text {
 	color: #909399;
 	font-size: 12px;
@@ -425,6 +557,28 @@ export default defineComponent({
 	display: flex;
 	align-items: center;
 	margin-bottom: 8px;
+}
+.build-progress {
+	margin: 0 0 16px;
+	padding: 12px 14px;
+	border: 1px solid #ebeef5;
+	border-radius: 4px;
+}
+.build-progress-heading {
+	display: flex;
+	gap: 14px;
+	align-items: center;
+	margin-bottom: 10px;
+	color: #606266;
+}
+.build-progress-reason,
+.build-progress-error {
+	margin-top: 8px;
+	font-size: 12px;
+	color: #909399;
+}
+.build-progress-error {
+	color: #f56c6c;
 }
 .log-status {
 	margin-left: 10px;

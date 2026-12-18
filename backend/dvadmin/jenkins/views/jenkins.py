@@ -22,8 +22,8 @@ from rest_framework import mixins, serializers, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import BasePermission, IsAuthenticated
 
-from dvadmin.jenkins.build_record import record_build
-from dvadmin.jenkins.models import JenkinsServer, JenkinsRolePermission
+from dvadmin.jenkins.build_record import parse_queue_id, record_build, sync_records
+from dvadmin.jenkins.models import JenkinsBuildRecord, JenkinsServer, JenkinsRolePermission
 from dvadmin.utils.json_response import DetailResponse, ErrorResponse
 from dvadmin.utils.serializers import CustomModelSerializer
 from dvadmin.utils.viewset import CustomModelViewSet
@@ -878,13 +878,16 @@ class JenkinsServerViewSet(CustomModelViewSet):
             #   真正点按钮的人只存在这张表里。record_build 内部吞掉所有异常，
             #   记账失败不会把发版带崩；303 合并请求的 queue_id 与已有记录相同
             #   → record_build 内部按 queue_id 判重，不会多记一行。
-            record_build(source, job, parameters=parameters,
-                         user=getattr(request, 'user', None), source_type='page',
-                         queue_url=queue_url, request=request)
+            build_record = record_build(source, job, parameters=parameters,
+                                        user=getattr(request, 'user', None), source_type='page',
+                                        queue_url=queue_url, request=request)
+            queue_id = parse_queue_id(queue_url)
             msg = (f"已触发构建：{job}（请求与排队中的构建相同，已被 Jenkins 合并，未重复触发）"
                    if merged else f"已触发构建：{job}")
             return DetailResponse(
-                data={'status': 'ok', 'job': job, 'queue_url': queue_url, 'merged': merged},
+                data={'status': 'ok', 'job': job, 'queue_url': queue_url,
+                      'queue_id': queue_id, 'build_record_id': getattr(build_record, 'pk', None),
+                      'merged': merged},
                 msg=msg,
             )
         return ErrorResponse(msg=f"触发构建失败 HTTP {code}：{str(body)[:300]}")
@@ -1070,11 +1073,47 @@ class JenkinsServerViewSet(CustomModelViewSet):
     def job_status(self, request, pk=None):
         source = self._get_source()
         job = request.query_params.get('job', '')
+        queue_id = request.query_params.get('queue_id', '')
         if not job:
             return ErrorResponse(msg="缺少 job 参数")
         if not self._check_job_allowed(request, source, job):
             return ErrorResponse(msg="无权限操作该 Job")
         job_path = quote(self._jenkins_path(job), safe='/')
+        if queue_id:
+            try:
+                queue_id = int(queue_id)
+            except (TypeError, ValueError):
+                return ErrorResponse(msg="queue_id 必须是数字")
+            rec = JenkinsBuildRecord.objects.filter(
+                server=source, job_full_path=job, queue_id=queue_id).first()
+            if rec is None:
+                return ErrorResponse(msg="未找到本次构建记录，无法跟踪构建进度")
+            # 以本次触发时保存的队列号定位构建，避免并发构建时误读 lastBuild。
+            sync_records(ids=[rec.pk])
+            rec.refresh_from_db()
+            estimated_duration = None
+            if rec.build_number is not None:
+                try:
+                    code, build_info, _ = self._request(
+                        source, f'/job/{job_path}/{rec.build_number}/api/json',
+                        method='GET',
+                        params={'tree': 'number,building,result,duration,timestamp,estimatedDuration'},
+                        timeout=30)
+                    if code == 200 and isinstance(build_info, dict):
+                        estimated_duration = build_info.get('estimatedDuration')
+                except Exception:
+                    # 状态与台账仍可用；预计时长仅用于估算进度。
+                    pass
+            return DetailResponse(data={
+                'number': rec.build_number,
+                'building': rec.status in ('pending', 'running'),
+                'status': rec.status,
+                'result': rec.result_raw or None,
+                'started_at': rec.started_at.strftime('%Y-%m-%d %H:%M:%S') if rec.started_at else None,
+                'duration': rec.duration_ms,
+                'estimatedDuration': estimated_duration,
+                'queue_reason': rec.description if rec.status == 'pending' else '',
+            }, msg="获取成功")
         try:
             code, body, _ = self._request(source, f'/job/{job_path}/lastBuild/api/json',
                                           method='GET', timeout=30)

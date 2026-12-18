@@ -44,8 +44,12 @@ export function GetJobParams(serverId: number, job: string, refresh = false) {
 	});
 }
 
-export function GetJobStatus(serverId: number, job: string) {
-	return request({ url: `/jenkins/server/${serverId}/job_status/`, method: 'get', params: { job } });
+export function GetJobStatus(serverId: number, job: string, queueId?: number | string) {
+	return request({
+		url: `/jenkins/server/${serverId}/job_status/`,
+		method: 'get',
+		params: queueId ? { job, queue_id: queueId } : { job },
+	});
 }
 
 export function GetConsole(serverId: number, job: string, build: string, start: number) {
