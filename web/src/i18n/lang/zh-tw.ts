@@ -92,6 +92,7 @@ export default {
       accessDenied: '拒絕訪問',
       requestAddressError: '請求地址出錯: {url}',
       requestTimeout: '請求超時',
+      operationTimeout: '請求超時，操作結果尚未確認。請先確認執行結果，避免重複提交。',
       serverError: '伺服器內部錯誤',
       serviceNotImplemented: '服務未實現',
       gatewayError: '網關錯誤',

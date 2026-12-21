@@ -41,6 +41,8 @@ function createService() {
 	// 创建一个 axios 实例
 	const service = axios.create({
 		timeout: 20000,
+		// 区分等待超时和浏览器主动中止请求。
+		transitional: { clarifyTimeoutError: true },
 		headers: {
 			'Content-Type': 'application/json;charset=utf-8',
 		},
@@ -136,6 +138,16 @@ function createService() {
 			}
 		},
 		(error) => {
+			if (error.code === 'ETIMEDOUT') {
+				const config = error.config || {};
+				const readOnly = ['get', 'head', 'options'].includes(config.method);
+				error.message = config.timeoutErrorMessage || i18n.global.t(
+					readOnly ? 'message.common.requestTimeout' : 'message.common.operationTimeout'
+				);
+				// 页面自行展示超时时仍记录原始请求信息，避免全局通知再弹一次。
+				errorLog(error, !config.handleTimeoutLocally);
+				return Promise.reject(error);
+			}
 			const status = get(error, 'response.status');
 			switch (status) {
 				case 400:
@@ -209,7 +221,6 @@ function createRequestFunction(service: any) {
 			headers: {
 				'Content-Type': 'application/json',
 			},
-			timeout: 5000,
 			baseURL: getBaseURL(),
 			data: {},
 		};

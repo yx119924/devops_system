@@ -78,7 +78,15 @@ export async function refreshPanel() {
 			panelStore.remoteFile = res?.data?.remote_file || '';
 		}
 	} catch (e: any) {
-		panelStore.error = errText(e);
+		if (e?.code === 'ETIMEDOUT' && panelStore.mode === 'detect') {
+			panelStore.results = [];
+			panelStore.error = '检测等待超时，请稍后在台账中查看本次检测结果。';
+		} else if (e?.code === 'ETIMEDOUT' && panelStore.mode === 'preview') {
+			panelStore.preview = null;
+			panelStore.error = '试跑等待超时，请稍后重试。';
+		} else {
+			panelStore.error = errText(e);
+		}
 	} finally {
 		panelStore.loading = false;
 	}
@@ -95,6 +103,7 @@ export async function runAction(kind: 'apply' | 'stop', row: any, refreshList: (
 		if (failed.length) {
 			ElMessage.warning(`${res?.msg || '完成'}；首个失败：${failed[0]?.message || '未知原因'}`);
 			// 失败时把逐台明细摊开给用户看，而不是只闪一句
+			panelStore.error = '';
 			panelStore.row = row;
 			panelStore.mode = 'detect';
 			panelStore.title = `${kind === 'apply' ? '下发' : '停止'}结果 - ${row?.name || ''}`;
@@ -104,10 +113,21 @@ export async function runAction(kind: 'apply' | 'stop', row: any, refreshList: (
 		} else {
 			ElMessage.success(res?.msg || '操作完成');
 		}
-		if (refreshList) await refreshList();
-		return true;
 	} catch (e: any) {
-		ElMessage.error(errText(e));
+		if (e?.code === 'ETIMEDOUT') {
+			const action = kind === 'apply' ? '下发' : '停止';
+			ElMessage.warning(`${action}等待超时，后台可能仍在执行。请先查看「${row.name}」的台账，避免重复操作。`);
+		} else {
+			ElMessage.error(errText(e));
+		}
 		return false;
 	}
+
+	// 列表请求由全局拦截器提示，刷新失败不改变已收到的操作结果。
+	try {
+		await refreshList();
+	} catch (e) {
+		console.warn('采集操作已返回，列表刷新未完成', e);
+	}
+	return true;
 }

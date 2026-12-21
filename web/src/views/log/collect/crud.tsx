@@ -132,7 +132,7 @@ export const createCrudOptions = function ({ crudExpose, context }: CreateCrudOp
 		} catch (e) {
 			return;
 		}
-		await runAction(kind, row, () => crudExpose?.refresh?.());
+		await runAction(kind, row, () => crudExpose.doRefresh());
 	};
 
 	return {

@@ -92,6 +92,7 @@ export default {
       accessDenied: 'Access denied',
       requestAddressError: 'Request address error: {url}',
       requestTimeout: 'Request timeout',
+      operationTimeout: 'Request timed out. Check the result before submitting again.',
       serverError: 'Internal server error',
       serviceNotImplemented: 'Service not implemented',
       gatewayError: 'Gateway error',

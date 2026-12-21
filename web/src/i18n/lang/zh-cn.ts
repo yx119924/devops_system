@@ -95,6 +95,7 @@ export default {
             accessDenied: '拒绝访问',
             requestAddressError: '请求地址出错: {url}',
             requestTimeout: '请求超时',
+            operationTimeout: '请求超时，操作结果尚未确认。请先核实执行结果，避免重复提交。',
             serverError: '服务器内部错误',
             serviceNotImplemented: '服务未实现',
             gatewayError: '网关错误',

@@ -24,7 +24,7 @@ export function DelObj(id: DelReq) {
 }
 
 export function TestSource(id: number) {
-	return request({ url: apiPrefix + id + '/test/', method: 'get' });
+	return request({ url: apiPrefix + id + '/test/', method: 'get', timeout: 60000 });
 }
 
 // ---------------- 角色可见目录授权（JenkinsRolePermission）----------------
