@@ -32,8 +32,8 @@ build_number 怎么对上号（★ 准确性的命门）
     GET  /queue/item/1234/api/json  →  executable.number = 567
     GET  /job/x/567/api/json        →  building / result / duration / timestamp
 
-队列号是"我这一次触发"的唯一身份。队列被 Jenkins 清理后只能按
-「触发时间之后该 Job 最早的构建」兜底，且**多条候选时宁可标 unknown 也不猜**。
+队列项被清理后，在同一服务器、同一 Job 的历史构建里按 queueId 找回构建号。
+仅当台账本身没有队列号时，才允许用有限时间窗口和提交参数辅助匹配。
 """
 import logging
 import re
@@ -73,6 +73,9 @@ RETENTION_DAYS = 90
 SYNC_LOOKBACK_DAYS = 7
 
 HTTP_TIMEOUT = (5, 15)          # (连接, 读取)
+HISTORY_PAGE_SIZE = 30
+HISTORY_MAX_PAGES = 3
+NO_QUEUE_WINDOW_MS = 120_000
 
 
 # ---------------------------------------------------------------------------
@@ -281,13 +284,14 @@ def _fetch_build(session, base, auth, jpath, number):
                      'number,building,result,duration,timestamp,url')
 
 
-def _fetch_recent_builds(session, base, auth, jpath):
-    body, _ = _get_json(session, '%s%s/api/json' % (base, jpath), auth,
-                        'builds[number,timestamp,duration,result,building]{0,30}')
-    if not body:
-        return []
-    builds = body.get('builds') or []
-    return [b for b in builds if isinstance(b, dict)]
+def _fetch_recent_builds(session, base, auth, jpath, start=0):
+    tree = 'builds[number,queueId,timestamp,duration,result,building]{%d,%d}' % (
+        start, start + HISTORY_PAGE_SIZE)
+    body, _ = _get_json(session, '%s%s/api/json' % (base, jpath), auth, tree)
+    builds = body.get('builds') if isinstance(body, dict) else None
+    if not isinstance(builds, list) or not all(isinstance(b, dict) for b in builds):
+        return None  # 查询异常不可当作查无匹配，留给下一轮重试
+    return builds
 
 
 def _apply_build(rec, info, source=None):
@@ -375,30 +379,72 @@ def apply_build_info(rec, info, source=None):
 
 
 def _fallback_match(session, base, auth, rec, source=None):
-    """队列被清理后按时间就近匹配。**只有唯一候选才认，多条一律标 unknown。**
-
-    ★ 宁可标"待核对"，也不能把别人的构建算到你头上 —— 台账的价值就是准确。
-    """
-    builds = _fetch_recent_builds(session, base, auth, _jpath(rec.job_full_path))
-    if not builds:
-        return False
-    triggered_ms = int((rec.create_datetime or timezone.now()).timestamp() * 1000) - 5000
-    candidates = [b for b in builds if (b.get('timestamp') or 0) >= triggered_ms]
-    if not candidates:
-        return False
-    if len(candidates) > 1:
+    """有队列号时绝不按时间认领别的构建。返回 False 表示稍后重试。"""
+    def unresolved(reason):
         rec.status = 'unknown'
-        rec.description = '触发时间附近该 Job 有 %d 条构建，无法确定归属，请到 Jenkins 人工核对' % len(candidates)
+        rec.description = '%s，请到 Jenkins 人工核对' % reason
         rec.last_sync_at = timezone.now()
         rec.save(update_fields=['status', 'description', 'last_sync_at', 'update_datetime'])
         return True
 
-    only = candidates[0]
-    rec.description = '队列记录已被 Jenkins 清理，按触发时间匹配到唯一候选 #%s' % only.get('number')
-    _apply_build(rec, only, source)
-    # ★ 必须在这里落盘：调用方拿到 True 就 return 了，不会再补一次 save
-    rec.last_sync_at = timezone.now()
-    rec.save()
+    jpath = _jpath(rec.job_full_path)
+    if rec.queue_id:
+        # 在有限历史范围内核对唯一性；翻页期间有新构建时，同一构建可能重复出现。
+        matches = {}
+        builds = _fetch_recent_builds(session, base, auth, jpath)
+        for page in range(1, HISTORY_MAX_PAGES + 1):
+            if builds is None:
+                return False
+            for build in builds:
+                if build.get('queueId') == rec.queue_id:
+                    matches[build.get('number')] = build
+            if len(matches) > 1:
+                return unresolved('队列号 %s 对应多条构建' % rec.queue_id)
+            if len(builds) < HISTORY_PAGE_SIZE or page == HISTORY_MAX_PAGES:
+                break
+            builds = _fetch_recent_builds(session, base, auth, jpath, page * HISTORY_PAGE_SIZE)
+        if not matches:
+            checked = (page - 1) * HISTORY_PAGE_SIZE + len(builds)
+            return unresolved('最近 %d 条构建中未找到队列号 %s' % (checked, rec.queue_id))
+        match = next(iter(matches.values()))
+        basis = '队列号 %s' % rec.queue_id
+    else:
+        if not rec.create_datetime:
+            return unresolved('缺少队列号和触发时间')
+        triggered = int(rec.create_datetime.timestamp() * 1000)
+        lower, upper = triggered - 5000, triggered + NO_QUEUE_WINDOW_MS
+        # 窗口尚未结束时，当前的唯一候选可能是紧邻本次触发的上一次构建。
+        if int(timezone.now().timestamp() * 1000) <= upper:
+            return False
+        if not rec.parameters:
+            return unresolved('缺少队列号和可核对的构建参数')
+        builds = _fetch_recent_builds(session, base, auth, jpath)
+        if builds is None:
+            return False
+        candidates = [b for b in builds if lower <= (b.get('timestamp') or 0) <= upper]
+        if len(builds) >= HISTORY_PAGE_SIZE and all((b.get('timestamp') or 0) >= lower
+                                                    for b in builds):
+            return unresolved('缺少队列号，近期构建未覆盖完整匹配时段')
+        if len(candidates) != 1:
+            return unresolved('缺少队列号，匹配时段内有 %d 条构建' % len(candidates))
+        match = candidates[0]
+        if not match.get('number'):
+            return unresolved('候选构建缺少构建号')
+        # 只查唯一候选的参数，不批量拉取历史参数，也不把参数值写进备注。
+        detail, _ = _get_json(session, '%s%s/%s/api/json' % (base, jpath, match['number']),
+                              auth, 'actions[parameters[name,value]]')
+        if not isinstance(detail, dict):
+            return False
+        values = {p['name']: p['value'] for action in detail.get('actions') or []
+                  for p in action.get('parameters') or [] if 'name' in p and 'value' in p}
+        if any(k not in values or str(values[k]) != str(v) for k, v in rec.parameters.items()):
+            return unresolved('缺少队列号，候选构建参数不匹配')
+        basis = '触发时间及构建参数'
+
+    if not match.get('number'):
+        return unresolved('匹配结果缺少构建号')
+    rec.description = '通过%s匹配到构建 #%s' % (basis, match['number'])
+    apply_build_info(rec, match, source)
     return True
 
 
