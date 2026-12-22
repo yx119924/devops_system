@@ -371,11 +371,13 @@ AUTHENTICATION_BACKENDS = ["dvadmin.utils.backends.CustomBackend"]
 # ================================================= #
 # ****************** simplejwt配置 ***************** #
 # ================================================= #
+LOGIN_IDLE_TIMEOUT = timedelta(hours=8)
+LOGIN_MAX_AGE = timedelta(days=7)
 SIMPLE_JWT = {
-    # token有效时长
-    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=1440),
-    # token刷新后的有效时间
-    "REFRESH_TOKEN_LIFETIME": timedelta(days=1),
+    # 只有前端主动续期才会移动空闲截止时间，普通请求不会延长会话。
+    "ACCESS_TOKEN_LIFETIME": LOGIN_IDLE_TIMEOUT,
+    "REFRESH_TOKEN_LIFETIME": LOGIN_IDLE_TIMEOUT,
+    "TOKEN_REFRESH_SERIALIZER": "dvadmin.utils.login_session.SessionRefreshSerializer",
     # 设置前缀
     "AUTH_HEADER_TYPES": ("JWT",),
     "ROTATE_REFRESH_TOKENS": True,

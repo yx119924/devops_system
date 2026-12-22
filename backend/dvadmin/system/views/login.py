@@ -20,6 +20,7 @@ from django.conf import settings
 from application import dispatch
 from dvadmin.system.models import Users
 from dvadmin.utils.json_response import ErrorResponse, DetailResponse
+from dvadmin.utils.login_session import SessionRefreshToken
 from dvadmin.utils.request_util import save_login_log
 from dvadmin.utils.serializers import CustomModelSerializer
 from dvadmin.utils.validator import CustomValidationError
@@ -55,6 +56,7 @@ class LoginSerializer(TokenObtainPairSerializer):
     登录的序列化器:
     重写djangorestframework-simplejwt的序列化器
     """
+    token_class = SessionRefreshToken
     captcha = serializers.CharField(
         max_length=6, required=False, allow_null=True, allow_blank=True
     )
@@ -211,6 +213,7 @@ class LoginTokenSerializer(TokenObtainPairSerializer):
     """
     登录的序列化器:
     """
+    token_class = SessionRefreshToken
 
     class Meta:
         model = Users

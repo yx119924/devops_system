@@ -55,6 +55,12 @@ class ApiLoggingMiddleware(MiddlewareMixin):
                 response.data = content if isinstance(content, dict) else {}
         except Exception:
             return
+        code = response.data.get('code')
+        if getattr(request.resolver_match, 'url_name', None) == 'token_refresh':
+            # 续期接口只审计结果，不保存令牌；SimpleJWT 成功时直接返回令牌对。
+            body = {}
+            if response.status_code == 200 and 'access' in response.data:
+                code = 2000
         user = get_request_user(request)
         info = {
             'request_ip': getattr(request, 'request_ip', 'unknown'),
@@ -63,12 +69,12 @@ class ApiLoggingMiddleware(MiddlewareMixin):
             'request_method': request.method,
             'request_path': request.request_path,
             'request_body': body,
-            'response_code': response.data.get('code'),
+            'response_code': code,
             'request_os': get_os(request),
             'request_browser': get_browser(request),
             'request_msg': request.session.get('request_msg'),
-            'status': True if response.data.get('code') in [2000, ] else False,
-            'json_result': {"code": response.data.get('code'), "msg": response.data.get('msg')},
+            'status': code == 2000,
+            'json_result': {"code": code, "msg": response.data.get('msg')},
         }
         operation_log, creat = OperationLog.objects.update_or_create(defaults=info, id=log_id)
         if not operation_log.request_modular and settings.API_MODEL_MAP.get(request.request_path, None):

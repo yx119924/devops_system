@@ -63,10 +63,10 @@ import { storeToRefs } from 'pinia';
 import { useThemeConfig } from '/@/stores/themeConfig';
 import { initFrontEndControlRoutes } from '/@/router/frontEnd';
 import { initBackEndControlRoutes } from '/@/router/backEnd';
-import { Session } from '/@/utils/storage';
 import { formatAxis } from '/@/utils/formatTime';
 import { NextLoading } from '/@/utils/loading';
 import * as loginApi from '/@/views/system/login/api';
+import { saveLoginSession } from '/@/utils/loginSession';
 import { useUserInfo } from '/@/stores/userInfo';
 import { DictionaryStore } from '/@/stores/dictionary';
 import { SystemConfigStore } from '/@/stores/systemConfig';
@@ -152,7 +152,7 @@ export default defineComponent({
 						if (res.code === 2000) {
               const {data} = res
               Cookies.set('username', res.data.username);
-              Session.set('token', res.data.access);
+              saveLoginSession(data);
               useUserInfo().setPwdChangeCount(data.pwd_change_count)
               if(data.pwd_change_count==0){
                 return router.push('/login');

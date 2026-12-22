@@ -46,8 +46,9 @@ export const Session = {
 	// 获取临时缓存
 	get(key: string) {
 		if (key === 'token') {
-			// 读 localStorage，与 origin 无关
-			return window.localStorage.getItem('token');
+			// 新会话将令牌对一次写入，旧版和 OAuth 登录仍可读取原始字符串。
+			const raw = window.localStorage.getItem('token');
+			return raw?.startsWith('{') ? readLoginSession(raw)?.access ?? null : raw;
 		}
 		let json = <string>window.sessionStorage.getItem(key);
 		return JSON.parse(json);
@@ -66,3 +67,26 @@ export const Session = {
 		window.sessionStorage.clear();
 	},
 };
+
+export interface LoginSession {
+	access: string;
+	refresh: string;
+	expiresAt: number;
+	finalWindow: boolean;
+}
+
+export function readLoginSession(raw = window.localStorage.getItem('token')): LoginSession | null {
+	if (!raw?.startsWith('{')) return null;
+	try {
+		const session = JSON.parse(raw);
+		return session.access && session.refresh && Number.isFinite(session.expiresAt) ? session : null;
+	} catch {
+		return null;
+	}
+}
+
+// 旧请求返回的 401 不能清掉已轮换或重新登录后的凭证。
+export function isStaleAuth(authorization?: unknown) {
+	return typeof authorization === 'string' && authorization.startsWith('JWT ')
+		&& authorization.slice(4) !== Session.get('token');
+}

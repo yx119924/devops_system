@@ -8,7 +8,7 @@ import { i18n } from '/@/i18n/index';
 import { errorLog, errorCreate } from './tools.ts';
 // import { env } from "/src/utils/util.env";
 // import { useUserStore } from "../store/modules/user";
-import { Local, Session } from '/@/utils/storage';
+import { isStaleAuth, Local, Session } from '/@/utils/storage';
 import qs from 'qs';
 import { getBaseURL } from './baseUrl';
 import { successMessage } from './message.js';
@@ -102,6 +102,7 @@ function createService() {
 						// window.location.reload();
 						break;
 					case 401:
+						if (isStaleAuth(response.config.headers?.Authorization)) return Promise.reject(dataAxios);
 						// Local.clear();
 						Session.clear();
 						dataAxios.msg = i18n.global.t('message.common.authFailed');
@@ -154,6 +155,7 @@ function createService() {
 					error.message = i18n.global.t('message.common.requestError');
 					break;
 				case 401:
+					if (isStaleAuth(error.config?.headers?.Authorization)) return Promise.reject(error);
 					// Local.clear();
 					Session.clear();
 					error.message = i18n.global.t('message.common.authExpired');

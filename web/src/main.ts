@@ -1,5 +1,6 @@
 import { createApp } from 'vue';
 import App from './App.vue';
+import { installLoginSession } from './utils/loginSession';
 import router from './router';
 import { directive } from '/@/directive/index';
 import { i18n } from '/@/i18n';
@@ -40,6 +41,7 @@ iconList.addIcon(forIconfont.list); // 添加iconfont dvadmin3的icon
 iconList.addIcon(elementPlus); // 添加element plus的图标
 iconList.addIcon(fontAwesome470); // 添加fontAwesome 470版本的图标
 
+installLoginSession();
 let app = createApp(App);
 
 scanAndInstallPlugins(app);

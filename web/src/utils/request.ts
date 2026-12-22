@@ -1,6 +1,6 @@
 import axios, { AxiosInstance, AxiosRequestConfig } from 'axios';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Session, Local } from '/@/utils/storage';
+import { isStaleAuth, Session, Local } from '/@/utils/storage';
 import qs from 'qs';
 import { i18n } from '/@/i18n/index';
 
@@ -42,7 +42,7 @@ service.interceptors.response.use(
 		const res = response.data;
 		if (res.code && res.code !== 0) {
 			// `token` 过期或者账号已在别处登录
-			if (res.code === 401 || res.code === 4001) {
+			if ((res.code === 401 || res.code === 4001) && !isStaleAuth(response.config.headers?.Authorization)) {
 				Session.clear(); // 清除浏览器全部临时缓存
 				window.location.href = '/'; // 去登录页
 				ElMessageBox.alert(i18n.global.t('message.common.logoutPrompt'), i18n.global.t('message.common.prompt'), {})
