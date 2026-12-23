@@ -2,11 +2,14 @@
 """
 告警规则同步服务：把平台告警规则生成 Prometheus alerting rules 并热加载
 """
+import hashlib
+import json
 import logging
 import os
 
 import requests
 import yaml
+from django.core.cache import cache
 
 logger = logging.getLogger(__name__)
 
@@ -598,6 +601,39 @@ def persist_alerts(payload):
     return created, updated, failed
 
 
+ALERT_NOTIFY_SUPPRESSION_SECONDS = 60 * 60
+
+
+def _alert_notify_key(channel_id, alert):
+    """生成渠道级告警通知指纹，避免同一故障影响不同渠道。"""
+    fingerprint = alert.get("fingerprint") or ""
+    if not fingerprint:
+        labels = alert.get("labels", {}) or {}
+        fingerprint = hashlib.sha256(
+            json.dumps(labels, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    return f"xwops:alert-notify:{channel_id}:{fingerprint}"
+
+
+def _filter_suppressed_alerts(alerts, channel_id):
+    """持续 firing 一小时内只保留首次通知；resolved 始终保留并清理抑制状态。"""
+    deliver = []
+    firing_keys = []
+    resolved_keys = []
+    suppressed = 0
+    for alert in alerts:
+        key = _alert_notify_key(channel_id, alert)
+        if alert.get("status", "firing") == "resolved":
+            deliver.append(alert)
+            resolved_keys.append(key)
+        elif cache.get(key):
+            suppressed += 1
+        else:
+            deliver.append(alert)
+            firing_keys.append(key)
+    return deliver, firing_keys, resolved_keys, suppressed
+
+
 def dispatch_alerts(payload):
     """把 Alertmanager webhook payload 分发到对应渠道（按群组路由）
     规则有 group 时只发 group.channels；规则没 group 时发全部启用渠道（向后兼容）。"""
@@ -625,7 +661,20 @@ def dispatch_alerts(payload):
     for ch in channels:
         if not routed[ch.id]:
             continue
-        content = render_alerts({**payload, 'alerts': routed[ch.id]})
+        alerts_to_send, firing_keys, resolved_keys, suppressed = _filter_suppressed_alerts(
+            routed[ch.id], ch.id
+        )
+        if suppressed:
+            logger.info(
+                "告警通知抑制：channel=%s suppressed=%d window=%ss",
+                ch.name, suppressed, ALERT_NOTIFY_SUPPRESSION_SECONDS,
+            )
+        if not alerts_to_send:
+            continue
+        for key in resolved_keys:
+            # 恢复会结束本次抑制窗口；即使恢复通知发送失败，后续复发也必须重新通知。
+            cache.delete(key)
+        content = render_alerts({**payload, 'alerts': alerts_to_send})
         from dvadmin.alert.secrets import decrypt_config
         try:
             cfg = decrypt_config(ch.config)
@@ -660,7 +709,12 @@ def dispatch_alerts(payload):
             else:
                 results.append({"channel": ch.name, "type": ch.type, "ok": False, "reason": f"未知渠道类型 {ch.type}"})
                 continue
-            results.append({"channel": ch.name, "type": ch.type, "ok": ok})
+            if ok:
+                for key in firing_keys:
+                    cache.set(key, "sent", ALERT_NOTIFY_SUPPRESSION_SECONDS)
+            results.append({
+                "channel": ch.name, "type": ch.type, "ok": ok, "suppressed": suppressed,
+            })
         except Exception as e:
             results.append({"channel": ch.name, "type": ch.type, "ok": False, "error": '发送失败，请检查配置和网络'})
     return route_note, results
