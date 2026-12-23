@@ -14,13 +14,14 @@
         default-first-option
         clearable
         :loading="indexLoading"
+        :disabled="indexLoading"
         style="width: 340px"
         @change="onIndexChange"
       >
         <el-option v-for="idx in indices" :key="idx.pattern" :label="idx.pattern" :value="idx.pattern">
           <span style="float: left">{{ idx.pattern }}</span>
           <span style="float: right; color: #909399; font-size: 12px; margin-left: 20px">
-            {{ idx.count ? idx.count + ' 索引 · ' + fmtDocs(idx.docs) + ' · ' + fmtSize(idx.size) : '暂无索引' }}
+            {{ idx.count ? idx.count + ' 索引 · ' + fmtDocs(idx.docs) + ' · ' + fmtSize(idx.size) : idx.current ? '数据源配置' : '暂无索引' }}
           </span>
         </el-option>
       </el-select>
@@ -77,7 +78,7 @@
         style="width: 240px"
         @keyup.enter="doSearch"
       />
-      <el-button type="primary" :loading="loading" @click="doSearch">查询</el-button>
+      <el-button type="primary" :loading="loading" :disabled="checkingFilters" @click="doSearch">查询</el-button>
       <el-button v-auth="'logSearch:Export'" type="primary" plain :disabled="!searched || !logs.length || loading || appliedSearch.source !== sourceId"
         @click="exportDialog?.open(appliedSearch, total, totalExact)">下载日志</el-button>
       <el-button v-auth="'logSearch:Export'" link type="primary" :disabled="!sourceId"
@@ -138,7 +139,7 @@
       </div>
       <!-- 加载更多：ES 的 from+size 最多翻到 10000 条，到顶后提示缩小范围 -->
       <div v-if="logs.length" class="load-more">
-        <el-button v-if="hasMore" :loading="loadingMore" @click="loadMore">加载更多</el-button>
+        <el-button v-if="hasMore" :disabled="loading" :loading="loadingMore" @click="loadMore">加载更多</el-button>
         <span v-else class="load-end">
           {{ logs.length >= 10000 ? '已达 1 万条上限，请缩小时间范围或加关键字' : '已全部显示' }}
         </span>
@@ -187,15 +188,17 @@ export default defineComponent({
     const hostOptions = ref<any[]>([]);
     const serviceOptions = ref<any[]>([]);
     const facetLoading = ref(false);
+    const checkingFilters = computed(() => facetLoading.value && !!(hosts.value.length || services.value.length));
+    // 切换数据源、索引或查询条件时，旧请求可能比新请求更晚完成。
+    let listVersion = 0;
+    let selectionVersion = 0;
+    let queryVersion = 0;
     const facetNotes = ref<string[]>([]);
     const loading = ref(false);
     // 分页状态（2026-11-30 加「加载更多」）
     const loadingMore = ref(false);
     const hasMore = ref(false);
-    // 首次查询直接取 5000 条；「加载更多」每次追加 1000 条（2026-11-30 用户要求）
-    // ★ 首次量大是为了「一眼看到足够的上下文」，代价是首屏渲染偏慢：
-    //   5000 个 .log-item 一次性进 DOM，低配机器会有 1~2 秒卡顿，属预期行为。
-    const INITIAL_SIZE = 5000;
+    const INITIAL_SIZE = 500;
     const MORE_SIZE = 1000;
     // ES 的 from+size 默认只允许翻到 10000 条（index.max_result_window）
     const ES_MAX_WINDOW = 10000;
@@ -311,22 +314,26 @@ export default defineComponent({
     /** 拉取索引模式列表（滚动索引已在后端归并成通配模式） */
     const loadIndices = async () => {
       if (!sourceId.value) return;
+      const version = ++listVersion;
       indexLoading.value = true;
       try {
         const res: any = await GetEsIndices(sourceId.value);
+        if (version !== listVersion) return;
         if (res?.code === 2000) {
+          const current = indexPattern.value;
+          const custom = current && !indices.value.some((x) => x.pattern === current);
           indices.value = res.data?.list || [];
-          // 优先选中数据源上配置的索引模式
-          const cur = indices.value.find((x: any) => x.current) || indices.value[0];
-          indexPattern.value = cur?.pattern || res.data?.current || '';
+          // 刷新时保留手填或仍在列表中的选择；初始化跳过后端置顶的配置占位项。
+          if (custom || (current && indices.value.some((x) => x.pattern === current))) return;
+          indexPattern.value = indices.value.find((x) => x.count > 0)?.pattern || '';
+          void onIndexChange();
         } else {
-          indices.value = [];
           ElMessage.error(res?.msg || '索引列表获取失败');
         }
       } catch (e) {
-        ElMessage.error('索引列表获取异常');
+        if (version === listVersion) ElMessage.error('索引列表获取异常');
       } finally {
-        indexLoading.value = false;
+        if (version === listVersion) indexLoading.value = false;
       }
     };
 
@@ -338,11 +345,12 @@ export default defineComponent({
      * ★ 拉完必须剔除「已选但新索引里不存在」的值，否则会带着失效条件去查，
      *   表现是「明明选了主机却 0 条」，而用户看不出条件已经失效。
      */
-    const loadFacets = async () => {
-      if (!sourceId.value || !indexPattern.value) return;
+    const loadFacets = async (version: number) => {
+      if (!sourceId.value || !indexPattern.value) return false;
       facetLoading.value = true;
       try {
         const res: any = await GetEsFacets(sourceId.value, indexPattern.value);
+        if (version !== selectionVersion) return false;
         if (res?.code === 2000) {
           hostOptions.value = res.data?.hosts || [];
           serviceOptions.value = res.data?.services || [];
@@ -351,21 +359,17 @@ export default defineComponent({
           const ss = new Set(serviceOptions.value.map((x: any) => x.value));
           hosts.value = hosts.value.filter((v) => hs.has(v));
           services.value = services.value.filter((v) => ss.has(v));
-        } else {
-          hostOptions.value = [];
-          serviceOptions.value = [];
-          facetNotes.value = [res?.msg || '筛选项获取失败'];
+          return true;
         }
+        facetNotes.value = [res?.msg || '筛选项获取失败'];
       } catch (e) {
-        hostOptions.value = [];
-        serviceOptions.value = [];
-        facetNotes.value = ['筛选项获取异常'];
+        if (version === selectionVersion) facetNotes.value = ['筛选项获取异常'];
       } finally {
-        facetLoading.value = false;
+        if (version === selectionVersion) facetLoading.value = false;
       }
+      return false;
     };
 
-    /** 切数据源时清空筛选（不同数据源的字段值不可互用） */
     const resetFacets = () => {
       hosts.value = [];
       services.value = [];
@@ -374,23 +378,40 @@ export default defineComponent({
       facetNotes.value = [];
     };
 
-    const onSourceChange = async () => {
+    const resetResults = () => {
+      ++selectionVersion;
+      ++queryVersion;
+      facetLoading.value = false;
+      loading.value = false;
+      loadingMore.value = false;
+      hasMore.value = false;
       searched.value = false;
       logs.value = [];
       expanded.value = new Set();
       total.value = 0;
       totalExact.value = true;
       activeIndex.value = '';
-      resetFacets();
-      await loadIndices();
-      await loadFacets();
     };
 
-    /** 切换索引后先刷新可选值再开查，省一次点击 */
+    const onSourceChange = async () => {
+      indices.value = [];
+      indexPattern.value = '';
+      resetResults();
+      resetFacets();
+      await loadIndices();
+    };
+
     const onIndexChange = async () => {
-      if (!sourceId.value || !indexPattern.value) return;
-      await loadFacets();
-      doSearch();
+      resetResults();
+      if (!sourceId.value || !indexPattern.value) return resetFacets();
+      const version = selectionVersion;
+      hostOptions.value = [];
+      serviceOptions.value = [];
+      facetNotes.value = [];
+      // 无已选条件时日志与聚合互不依赖；有旧条件时先确认它们在新索引中仍有效。
+      const facets = loadFacets(version);
+      if (checkingFilters.value && (!(await facets) || version !== selectionVersion)) return;
+      await doSearch();
     };
 
     /**
@@ -400,7 +421,8 @@ export default defineComponent({
      *   两个数一旦不同步（比如某次请求中途失败），就会出现跳页或重复 —— 而且不报错。
      */
     const fetchLogs = async (append: boolean, criteria: SearchCriteria) => {
-      const pageSize = append ? MORE_SIZE : INITIAL_SIZE;
+      const version = queryVersion;
+      const pageSize = append ? Math.min(MORE_SIZE, ES_MAX_WINDOW - logs.value.length) : INITIAL_SIZE;
       const params: any = {
         index: criteria.index,
         keyword: criteria.keyword,
@@ -415,7 +437,7 @@ export default defineComponent({
       if (criteria.hosts.length) params.hosts = criteria.hosts;
       if (criteria.services.length) params.services = criteria.services;
       const res: any = await SearchLogs(criteria.source, params);
-      if (sourceId.value !== criteria.source) return false;
+      if (version !== queryVersion) return false;
       if (res?.code !== 2000) {
         ElMessage.error(res?.msg || (append ? '加载更多失败' : '查询失败'));
         return false;
@@ -433,6 +455,7 @@ export default defineComponent({
     };
 
     const doSearch = async () => {
+      if (checkingFilters.value) return;
       if (!sourceId.value) {
         ElMessage.warning('请先选择 ES 数据源');
         return;
@@ -441,6 +464,8 @@ export default defineComponent({
         ElMessage.warning('请先选择索引模式');
         return;
       }
+      const version = ++queryVersion;
+      loadingMore.value = false;
       loading.value = true;
       const criteria: SearchCriteria = {
         source: sourceId.value,
@@ -454,26 +479,27 @@ export default defineComponent({
         services: [...services.value],
       };
       try {
-        if (await fetchLogs(false, criteria)) {
+        if ((await fetchLogs(false, criteria)) && version === queryVersion) {
           appliedSearch.value = criteria;
           searched.value = true;
         }
       } catch (e) {
-        ElMessage.error('查询异常');
+        if (version === queryVersion) ElMessage.error('查询异常');
       } finally {
-        loading.value = false;
+        if (version === queryVersion) loading.value = false;
       }
     };
 
     const loadMore = async () => {
-      if (loadingMore.value || !hasMore.value) return;
+      if (loading.value || loadingMore.value || !hasMore.value) return;
+      const version = queryVersion;
       loadingMore.value = true;
       try {
         await fetchLogs(true, appliedSearch.value);
       } catch (e) {
-        ElMessage.error('加载更多异常');
+        if (version === queryVersion) ElMessage.error('加载更多异常');
       } finally {
-        loadingMore.value = false;
+        if (version === queryVersion) loadingMore.value = false;
       }
     };
 
@@ -485,7 +511,6 @@ export default defineComponent({
           if (sources.value.length) {
             sourceId.value = sources.value[0].id;
             await loadIndices();
-            await loadFacets();
           }
         }
       } catch (e) {
@@ -500,7 +525,7 @@ export default defineComponent({
       hosts, services, hostOptions, serviceOptions, facetLoading, facetNotes,
       loadingMore, hasMore,
       levels, shortcuts, levelTag, rowLevelClass, expandLabel, toggleExpand,
-      fmtDocs, fmtSize, shortFile, loadIndices, loadFacets, onSourceChange, onIndexChange, doSearch, loadMore,
+      fmtDocs, fmtSize, shortFile, loadIndices, checkingFilters, onSourceChange, onIndexChange, doSearch, loadMore,
     };
   },
 });
