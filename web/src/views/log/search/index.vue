@@ -99,6 +99,7 @@
           </span>
           <span v-if="!totalExact" class="cap-tip">已达 ES 统计上限，实际更多（缩小时间范围可看准）</span>
           <span v-if="activeIndex"> · 索引 <code>{{ activeIndex }}</code></span>
+          <span v-if="limited && hasMore" class="cap-tip">日志较大，已分批返回，可继续加载</span>
         </template>
         <span v-else>请选择数据源与索引模式后查询</span>
       </div>
@@ -113,8 +114,13 @@
           <span class="log-time">{{ row.log.timestamp || '-' }}</span>
           <el-tag :type="levelTag(row.log.level)" size="small" effect="light">{{ row.log.level || '-' }}</el-tag>
           <div class="log-body">
-            <!-- 换行/缩进由 CSS white-space: pre-wrap 保留；超长日志默认折叠，点按钮展开 -->
+            <div v-if="row.log.oversized">
+              单条日志过大，正文未在列表加载（{{ row.log.index }} / {{ row.log.id }}）
+              <el-button v-auth="'logSearch:Export'" link type="primary" :disabled="loading || exporting"
+                @click="exportSingle(row.log)">下载本条原文</el-button>
+            </div>
             <div
+              v-else
               class="log-msg"
               :class="{ 'is-long': row.long, 'is-expanded': expanded.has(row.i) }"
             >
@@ -151,7 +157,7 @@
 <script lang="ts">
 import { computed, defineComponent, onMounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
-import { GetEsList, GetEsIndices, GetEsFacets, SearchLogs } from './api';
+import { GetEsList, GetEsIndices, GetEsFacets, SearchLogs, logExport } from './api';
 
 import LogExportDialog from './LogExportDialog.vue';
 import type { SearchCriteria } from './api';
@@ -198,8 +204,11 @@ export default defineComponent({
     // 分页状态（2026-11-30 加「加载更多」）
     const loadingMore = ref(false);
     const hasMore = ref(false);
+    const limited = ref(false);
+    const exporting = ref(false);
     const INITIAL_SIZE = 500;
     const MORE_SIZE = 1000;
+    let nextSize = MORE_SIZE;
     // ES 的 from+size 默认只允许翻到 10000 条（index.max_result_window）
     const ES_MAX_WINDOW = 10000;
     const searched = ref(false);
@@ -240,7 +249,8 @@ export default defineComponent({
     const rows = computed(() =>
       logs.value.map((log: any, i: number) => {
         const msg = String(log.message || '-');
-        const lines = msg.split(/\r?\n/).length;
+        let lines = 1;
+        for (let at = msg.indexOf('\n'); at >= 0; at = msg.indexOf('\n', at + 1)) lines++;
         return {
           i,
           log,
@@ -260,7 +270,8 @@ export default defineComponent({
       const parts = [];
       let cursor = 0;
       let match = matcher.exec(text);
-      while (match) {
+      // 高频短词不能生成数百万个 DOM 节点；超出高亮预算的尾部仍以完整纯文本渲染。
+      while (match && parts.length < 2000) {
         const at = match.index;
         if (at > cursor) parts.push({ text: text.slice(cursor, at), hit: false });
         parts.push({ text: match[0], hit: true });
@@ -422,8 +433,9 @@ export default defineComponent({
      */
     const fetchLogs = async (append: boolean, criteria: SearchCriteria) => {
       const version = queryVersion;
-      const pageSize = append ? Math.min(MORE_SIZE, ES_MAX_WINDOW - logs.value.length) : INITIAL_SIZE;
+      const pageSize = append ? Math.min(nextSize, ES_MAX_WINDOW - logs.value.length) : INITIAL_SIZE;
       const params: any = {
+        compact: true,
         index: criteria.index,
         keyword: criteria.keyword,
         search_mode: criteria.mode,
@@ -449,8 +461,11 @@ export default defineComponent({
       total.value = res.data?.total ?? 0;
       totalExact.value = res.data?.total_exact !== false;
       activeIndex.value = res.data?.index || criteria.index;
-      // 还能不能再翻：这一批取满了，且没撞上 ES 的 1 万条翻页上限
-      hasMore.value = items.length === pageSize && logs.value.length < ES_MAX_WINDOW;
+      limited.value = res.data?.limited === true;
+      // 超限后按实际容量请求下一批，日志变小时逐步恢复常规批量。
+      nextSize = limited.value ? Math.max(1, items.length) : Math.min(MORE_SIZE, pageSize * 2);
+      hasMore.value = items.length > 0 && logs.value.length < ES_MAX_WINDOW &&
+        (res.data?.has_more ?? (items.length === pageSize));
       return true;
     };
 
@@ -467,6 +482,9 @@ export default defineComponent({
       const version = ++queryVersion;
       loadingMore.value = false;
       loading.value = true;
+      searched.value = false;
+      logs.value = [];
+      hasMore.value = false;
       const criteria: SearchCriteria = {
         source: sourceId.value,
         index: indexPattern.value,
@@ -487,6 +505,23 @@ export default defineComponent({
         if (version === queryVersion) ElMessage.error('查询异常');
       } finally {
         if (version === queryVersion) loading.value = false;
+      }
+    };
+
+    const exportSingle = async (log: { id: string; index: string }) => {
+      if (exporting.value || loading.value) return;
+      const { source, mode, ...filters } = appliedSearch.value;
+      exporting.value = true;
+      try {
+        await logExport(source, {
+          ...filters, search_mode: mode, single_log: { index: log.index, id: log.id },
+          action: 'start', scope: 'matched', format: 'log', order: 'desc',
+        });
+        exportDialog.value?.history(source);
+      } catch (e) {
+        ElMessage.error(e instanceof Error ? e.message : '提交单条日志下载失败');
+      } finally {
+        exporting.value = false;
       }
     };
 
@@ -523,7 +558,7 @@ export default defineComponent({
       timeRange, level, keyword, searchMode, appliedSearch, searchModeLabel, loading, searched, total, totalExact, logs,
       rows, expanded,
       hosts, services, hostOptions, serviceOptions, facetLoading, facetNotes,
-      loadingMore, hasMore,
+      loadingMore, hasMore, limited, exporting, exportSingle,
       levels, shortcuts, levelTag, rowLevelClass, expandLabel, toggleExpand,
       fmtDocs, fmtSize, shortFile, loadIndices, checkingFilters, onSourceChange, onIndexChange, doSearch, loadMore,
     };

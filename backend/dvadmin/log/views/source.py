@@ -12,6 +12,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone as dt_timezone
 
+import ijson
 import requests
 from rest_framework import serializers
 from rest_framework.decorators import action
@@ -45,9 +46,9 @@ _SKIP_PREFIX = ('.', 'monitoring-', 'ilm-history', 'security-', 'deprecation-', 
 # 命中总数统计上限：ES 默认 10000，超了只返回 relation=gte；放宽到 10 万兼顾准确与性能
 TOTAL_HIT_CAP = 100000
 
-# 单次检索最多返回多少条日志。前端首次取 5000（2026-11-30 用户要求，原为 100），
-# 「加载更多」每次 1000。★ 不要去掉这个上限：一次返回几万条 _source 会把
-# 后端序列化、网络传输、浏览器 JSON 解析三处同时拖慢，表现为「查询转圈很久然后无响应」。
+# 条数保护和解压后的字节保护独立生效，导出不走列表预算。
+_PAGE_BYTES = 5 * 1024 * 1024
+_CHUNK_BYTES = 64 * 1024
 MAX_PAGE_SIZE = 5000
 _MESSAGE_FIELDS = ('message', 'msg', 'log_message')
 _SEARCH_MODES = ('phrase', 'fulltext', 'advanced')
@@ -414,6 +415,14 @@ def _search_spec(source, body):
     if services:
         filters.append({"terms": {"service_name": services}})
 
+    # 单条下载沿用现有权限和筛选，文档标识只用作附加过滤条件。
+    if 'single_log' in body:
+        doc = body['single_log']
+        if not isinstance(doc, dict) or not all(isinstance(doc.get(k), str) and doc[k]
+                                                for k in ('index', 'id')):
+            raise ValueError('日志标识无效')
+        filters.extend([{'term': {'_index': doc['index']}}, {'ids': {'values': [doc['id']]}}])
+
     dsl = {"query": {"bool": {}}}
     if must:
         dsl["query"]["bool"]["must"] = must
@@ -450,6 +459,67 @@ def _log_row(h):
         "file": _dig(src, 'log.file.path') or '',
         "_source": src,
     }
+
+
+# 与 _log_row 的字段回退顺序对应，避免把无关大字段带回列表。
+_LIST_FIELDS = [
+    *_MESSAGE_FIELDS, '@timestamp', 'timestamp', 'time', 'level', 'log_level', 'severity',
+    'host', 'hostname', 'server_ip', 'ip', 'agent.hostname', 'service', 'app', 'service_name',
+    'container_name', 'dissect.service_name', 'container.name', 'kubernetes.container.name',
+    'env_name', 'env', 'environment', 'log.file.path',
+]
+
+
+def _read_log_page(response, started, compact):
+    """按解压后字节计费。只交付完整命中，只有主动触及预算才允许提前结束。"""
+    meta = {}
+    rows = []
+    received = 0
+    limited = False
+    events = ijson.sendable_list()
+    parser = ijson.parse_coro(events)
+    hit = None
+    for chunk in response.iter_content(_CHUNK_BYTES):
+        if time.monotonic() - started > 20:
+            raise requests.exceptions.Timeout()
+        received += len(chunk)
+        # 预留一个块给刚好 5 MiB 的正文及 ES 元数据。
+        if received > _PAGE_BYTES + _CHUNK_BYTES:
+            limited = True
+            break
+        parser.send(chunk)
+        for path, event, value in events:
+            if path == 'hits.hits.item' and event == 'start_map':
+                hit = ijson.ObjectBuilder()
+            if hit is not None:
+                hit.event(event, value)
+                if path == 'hits.hits.item' and event == 'end_map':
+                    row = _log_row(hit.value)
+                    if compact:
+                        row.pop('_source')
+                    rows.append(row)
+                    hit = None
+            elif path in ('timed_out', '_shards.failed', 'hits.total', 'hits.total.value',
+                          'hits.total.relation') and event in ('number', 'boolean', 'string'):
+                meta[path] = value
+            elif path == 'hits.hits' and event == 'start_array':
+                meta['array'] = True
+        del events[:]
+    else:
+        parser.close()  # 自然结束时校验 JSON，不能把断流误报为成功。
+
+    if meta.get('timed_out') or meta.get('_shards.failed'):
+        raise ValueError('ES 查询超时或部分分片失败，请缩小时间范围后重试')
+    total = meta.get('hits.total.value', meta.get('hits.total'))
+    if total is None or not meta.get('array'):
+        raise ValueError('ES 未返回有效的日志结果')
+    if limited and not rows:
+        # 第一条就超限：保留真实位置，按索引和 ID 从原查询单条导出。
+        doc = hit.value if hit is not None else {}
+        if not doc.get('_id') or not doc.get('_index'):
+            raise ValueError('单条日志过大且无法定位，请缩小范围后导出')
+        rows.append({'index': doc['_index'], 'id': doc['_id'], 'oversized': True})
+    return rows, total, meta.get('hits.total.relation', 'eq') == 'eq', received, limited
 
 
 class ElasticsearchSourceViewSet(CustomModelViewSet):
@@ -574,10 +644,6 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
         except ValueError as exc:
             return ErrorResponse(msg=str(exc))
         try:
-            # ★ 单页上限（2026-11-30 由 200 放宽到 5000）：
-            #   前端首次查询取 INITIAL_SIZE=5000，之后「加载更多」每次 1000。
-            #   仍有上限 —— 一次把几万条 _source 塞进响应，序列化 + 传输 + 浏览器解析都会拖垮，
-            #   而且 ES 的 from+size 本身就翻不过 max_result_window（默认 1 万）。
             size = max(1, min(int(body.get('size', 50)), MAX_PAGE_SIZE))
         except (TypeError, ValueError):
             size = 50
@@ -586,13 +652,8 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
         except (TypeError, ValueError):
             offset = 0
 
-        # ★★ 排序必须**唯一**，否则 from/size 翻页会重复或漏（2026-11-30 加「加载更多」时补）：
-        #   只按 @timestamp 排时，同一毫秒的多条日志先后由 ES 内部决定；
-        #   第 1 页和第 2 页是两次独立请求，两次之间的内部顺序可能变 ⇒
-        #   用户会看到重复条目，同时另一些条目永远翻不到。
-        #   用 filebeat 写入的 log.offset 做 tie-break：同一文件内单调递增且唯一。
-        #   ★ missing: _last —— 老索引（非 filebeat 采集）没有该字段，排序时当作排在最后，
-        #     不会报错；若写成 missing: _first 会把没有偏移的文档全部顶到最前，打乱时间序。
+        # 保留现有排序；固定分片副本偏好减少分页时同排序值的漂移。
+        compact = body.get('compact') is True
         dsl = {
             "size": size,
             "from": offset,
@@ -604,62 +665,42 @@ class ElasticsearchSourceViewSet(CustomModelViewSet):
             ],
             "query": query,
         }
-        url = f"{base}/{index}/_search"
-        # ★ 计时埋点（2026-10-09 加）：
-        #   排「大索引检索 5s 超时」时得到一个反常事实 —— 在同一台 ES 上直连复刻该 DSL
-        #   只要 **0.65s**，而 `GetEsIndices`（同一个 5s 前端超时、同一个 ES 地址）也能成功，
-        #   即 django→ES 这条路是通的。也就是说「5s 到底被谁吃掉」当时**没有任何数据能区分**
-        #   「ES 那一步慢」还是「django/网络慢」，只能靠猜。
-        #   这行日志把 **ES 往返耗时** 单独打出来，下次再超时，`docker logs dvadmin3-django`
-        #   里比对 es=xxxms 与请求总耗时，一眼就能分清是谁的问题。
-        _t0 = time.monotonic()
+        if compact:
+            dsl['_source'] = _LIST_FIELDS
+        started = time.monotonic()
         try:
-            resp = requests.post(url, json=dsl, auth=source.get_auth(), timeout=20)
+            with requests.post(
+                f'{base}/{index}/_search', json=dsl, auth=source.get_auth(), timeout=20,
+                params={'allow_partial_search_results': 'false', 'preference': f'log-{source.id}'},
+                headers={'Accept-Encoding': 'identity'}, stream=True, allow_redirects=False,
+            ) as response:
+                if response.status_code == 404:
+                    return ErrorResponse(msg=f'索引不存在或没有匹配的索引：{index}')
+                if response.status_code in (401, 403):
+                    return ErrorResponse(msg='ES 认证失败或账号无权限，请检查用户名与密码')
+                if response.status_code != 200:
+                    return ErrorResponse(msg=f'ES 返回 HTTP {response.status_code}')
+                logs, total, exact, received, limited = _read_log_page(response, started, compact)
         except requests.exceptions.Timeout:
-            logger.warning("[log.search] ES 自身超时(20s) source=%s index=%s 已耗时=%.0fms url=%s",
-                           source.id, index, (time.monotonic() - _t0) * 1000, url)
-            return ErrorResponse(msg=f"ES 请求超时（20s）：{base}")
-        except requests.exceptions.ConnectionError:
-            logger.warning("[log.search] ES 连接失败 source=%s index=%s 已耗时=%.0fms url=%s",
-                           source.id, index, (time.monotonic() - _t0) * 1000, url)
-            return ErrorResponse(msg=f"无法连接 ES：{base}")
-        except requests.exceptions.RequestException as e:
-            logger.warning("[log.search] ES 请求异常 source=%s index=%s 已耗时=%.0fms err=%s",
-                           source.id, index, (time.monotonic() - _t0) * 1000, e)
-            return ErrorResponse(msg=f"ES 请求异常：{e}")
+            logger.warning('[log.search] ES 超时 source=%s index=%s', source.id, index)
+            return ErrorResponse(msg='ES 请求超时（20s），请缩小时间范围后重试')
+        except (requests.exceptions.RequestException, ijson.JSONError, OverflowError) as exc:
+            logger.warning('[log.search] ES 响应异常 source=%s index=%s type=%s',
+                           source.id, index, type(exc).__name__)
+            return ErrorResponse(msg='ES 请求失败或响应不完整，请重试')
+        except ValueError as exc:
+            return ErrorResponse(msg=str(exc))
 
-        logger.info("[log.search] source=%s index=%s level=%s search_mode=%s size=%s offset=%s range=%s..%s "
-                    "-> es=%.0fms http=%s bytes=%d",
+        end = offset + len(logs)
+        more = end < total if exact else limited or len(logs) == size
+        logger.info('[log.search] source=%s index=%s level=%s search_mode=%s size=%s offset=%s '
+                    'range=%s..%s -> es=%.0fms http=200 bytes=%d rows=%d limited=%s',
                     source.id, index, level or '-', search_mode, size, offset, from_ts or '-', to_ts or '-',
-                    (time.monotonic() - _t0) * 1000, resp.status_code, len(resp.content))
-
-        if resp.status_code == 404:
-            return ErrorResponse(msg=f"索引不存在或没有匹配的索引：{index}")
-        if resp.status_code in (401, 403):
-            return ErrorResponse(msg='ES 认证失败或账号无权限，请检查用户名与密码')
-        if resp.status_code != 200:
-            return ErrorResponse(msg=f"ES 返回 HTTP {resp.status_code}：{resp.text[:300]}")
-
-        try:
-            data = resp.json()
-        except ValueError:
-            return ErrorResponse(msg="ES 返回非 JSON 响应")
-
-        hits = (data.get('hits') or {}).get('hits', [])
-        total_raw = (data.get('hits') or {}).get('total', 0)
-        # ES 7+ total 是 {value, relation}；relation=gte 表示真实总数超过统计上限
-        if isinstance(total_raw, dict):
-            total = total_raw.get('value', 0)
-            total_exact = total_raw.get('relation') == 'eq'
-        else:
-            total = total_raw or 0
-            total_exact = True
-
-        logs = [_log_row(h) for h in hits]
-
+                    (time.monotonic() - started) * 1000, received, len(logs), limited)
         return DetailResponse(
-            data={"total": total, "total_exact": total_exact, "logs": logs, "index": index},
-            msg="查询成功",
+            data={'total': total, 'total_exact': exact, 'logs': logs, 'index': index,
+                  'has_more': bool(logs) and end < 10000 and more, 'limited': limited},
+            msg='查询成功',
         )
 
     # ★ detail=True 不能改成 False（2026-11-05 踩过）：

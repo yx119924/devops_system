@@ -18,6 +18,7 @@ openpyxl==3.1.5
 #   变更本行后必须重建 django 镜像，仅重启容器不会安装依赖。
 python-docx==1.1.2
 requests==2.32.4
+ijson==3.4.0.post0
 typing-extensions==4.12.2
 tzlocal==5.2
 channels==4.1.0
